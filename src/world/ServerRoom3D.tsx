@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import * as THREE from 'three';
 import { NetworkSim } from '../sim/core/network_sim';
 import { sounds } from '../utils/audio';
+import { toShortName } from '../sim/net/ifname';
+import { activateRackPort, SWITCH_PATCH_PORTS } from './rackCabling';
 import {
   createRackPlate, frontRackView, rackUnitAccent, rackUnitView, rearRackView,
   roomOrbitFov, roomOverview, PORTRAIT_ROOM_SHIFT, RACK_LAYOUT, type RackName,
@@ -35,6 +37,8 @@ import {
 } from 'lucide-react';
 
 interface ServerRoom3DProps {
+  active: boolean;
+  onUnavailable: () => void;
   sim: NetworkSim;
   /** Rebuilds port sockets when the mission changes (different devices). */
   scenarioId: string;
@@ -458,6 +462,8 @@ const linkKeyOf = (a: string, b: string) => `${a}|${b}`;
 const portIs = (portId: string, ifName: string) => portId.endsWith(`:${ifName}`);
 
 export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
+  active,
+  onUnavailable,
   sim,
   scenarioId,
   simRevision,
@@ -508,7 +514,6 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   const focusedWorkstationId = cameraPreset === 'desk_1'
     ? primaryWorkstationId
     : cameraPreset === 'desk_2' && hasSecondWorkstation ? 'PC-B' : null;
-  const [sceneUnavailable, setSceneUnavailable] = useState(false);
   const touchDirections = useRef(new Map<number, string>());
   const stopTouchMovement = (event: React.PointerEvent<HTMLButtonElement>) => {
     touchDirections.current.delete(event.pointerId);
@@ -1195,10 +1200,10 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       terminalBackdrop.dispose();
       sceneRef.current = null;
       cameraRef.current = null;
-      setSceneUnavailable(true);
+      onUnavailable();
       return;
     }
-    setSceneUnavailable(false);
+    renderer.domElement.addEventListener('webglcontextlost', onUnavailable);
     renderer.setSize(width, height);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -2010,14 +2015,12 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     }
 
     // Switch S1 Sockets (Rack A)
-    const switchKeyPorts = [
-      { name: 'Fa0/1', canonical: 'FastEthernet0/1', x: -1.8 - 0.32 },
-      { name: 'Fa0/2', canonical: 'FastEthernet0/2', x: -1.8 - 0.24 },
-      { name: 'Fa0/3', canonical: 'FastEthernet0/3', x: -1.8 - 0.16 },
-      { name: 'Fa0/4', canonical: 'FastEthernet0/4', x: -1.8 - 0.08 },
-      { name: 'Fa0/5', canonical: 'FastEthernet0/5', x: -1.8 + 0.0 },
-      { name: 'Gi0/1', canonical: 'GigabitEthernet0/1', x: -1.8 + 0.28 },
-    ];
+    const switchPortOffsets = [-0.32, -0.24, -0.16, -0.08, 0, 0.28];
+    const switchKeyPorts = SWITCH_PATCH_PORTS.map((canonical, index) => ({
+      canonical,
+      name: toShortName(canonical),
+      x: -1.8 + switchPortOffsets[index],
+    }));
     for (const p of switchKeyPorts) {
       const portId = `S1:${p.canonical}`;
       const isReserved = sim.reservedPorts.has(portId);
@@ -2732,83 +2735,34 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         material.dispose();
       }
       roomProps.dispose();
+      sceneRef.current = null;
+      cameraRef.current = null;
+      rendererRef.current = null;
       terminalBackdrop.dispose();
+      renderer.domElement.removeEventListener('webglcontextlost', onUnavailable);
       renderer.dispose();
+      renderer.forceContextLoss();
     };
-  }, [sim, scenarioId, primaryWorkstationId, hasSecondWorkstation]);
+  }, [active, sim, scenarioId, primaryWorkstationId, hasSecondWorkstation, onUnavailable]);
 
-  // Handle clicking a port for cabling interaction
   const handlePortClick = (marker: PortMarker) => {
     sounds.playKeyClick();
+    const action = activateRackPort(sim, selectedPort, marker.portId);
+    onSelectPort(action.selectedPort);
+    showToast(action.message);
 
-    if (marker.isReserved) {
-      sounds.playErrorBeep();
-      showToast(`⚠️ Port ${marker.portId} is reserved (dust cap attached). Cabling blocked.`);
-      return;
+    if (action.kind === 'blocked') sounds.playErrorBeep();
+    if (action.kind === 'connected') {
+      const activeColorHex = CABLE_COLORS.find((c) => c.css === activeCableColor)?.hex ?? 0x2563eb;
+      const linkKey = linkKeyOf(action.from, action.to);
+      setCustomCableColors((prev) => ({ ...prev, [linkKey]: activeColorHex }));
+      setSelectedCableKey(linkKey);
+    } else if (action.kind === 'disconnected') {
+      setSelectedCableKey(null);
     }
-
-    const [devId, ifName] = marker.portId.split(':');
-    const dev = sim.devices.get(devId);
-    const iface = dev?.getInterface(ifName);
-
-    // Holding a cable and clicking an occupied port: refuse instead of unplugging it.
-    if (iface?.peer && selectedPort && selectedPort !== marker.portId) {
-      sounds.playErrorBeep();
-      showToast(`⚠️ Port ${marker.portId} is already in use. Pick a free port (dark LED).`);
-      return;
-    }
-
-    // If port already has a cable connected, clicking it unplugs it!
-    if (iface?.peer) {
-      const res = sim.disconnectLink(marker.portId);
-      if (res.ok) {
-        sounds.playCableSnap();
-        showToast(`🔌 Unplugged cable from ${marker.portId}. Cable returned to inventory.`);
-        onSelectPort(null);
-        setSelectedCableKey(null);
-        updateCablesAndLeds();
-      } else {
-        sounds.playErrorBeep();
-        showToast(`⚠️ ${res.reason || 'Cannot unplug cable'}`);
-      }
-      return;
-    }
-
-    // Port is free
-    if (!selectedPort) {
-      if (sim.spareCablesCount <= 0) {
-        sounds.playErrorBeep();
-        showToast('⚠️ No spare cables remaining in inventory.');
-        return;
-      }
-      onSelectPort(marker.portId);
-      showToast(`Selected port ${marker.portId}. Now click a destination port to plug in cable.`);
-    } else {
-      if (selectedPort === marker.portId) {
-        onSelectPort(null);
-        showToast('Cabling cancelled.');
-        return;
-      }
-
-      const res = sim.connectLink(selectedPort, marker.portId);
-      if (res.ok) {
-        sounds.playCableSnap();
-        const activeColorHex = CABLE_COLORS.find((c) => c.css === activeCableColor)?.hex || 0x2563eb;
-        const linkKey = linkKeyOf(selectedPort, marker.portId);
-        setCustomCableColors((prev) => ({
-          ...prev,
-          [linkKey]: activeColorHex,
-        }));
-        setSelectedCableKey(linkKey);
-
-        showToast(`✅ Connected Cat6 cable: ${selectedPort} ↔ ${marker.portId}`);
-        onSelectPort(null);
-        updateCablesAndLeds();
-      } else {
-        sounds.playErrorBeep();
-        showToast(`❌ Cabling rejected: ${res.reason || 'Invalid connection'}`);
-        onSelectPort(null);
-      }
+    if (action.kind === 'connected' || action.kind === 'disconnected') {
+      sounds.playCableSnap();
+      updateCablesAndLeds();
     }
   };
 
@@ -2894,17 +2848,12 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     });
   };
 
+  if (!active) return null;
+
   return (
     <div className="relative w-full h-full select-none overflow-hidden bg-slate-950 font-sans" data-walking={cameraStyle !== 'orbit'}>
       {/* 3D WebGL Canvas */}
       <div ref={mountRef} className="room-canvas w-full h-full" />
-      {sceneUnavailable ? (
-        <div className="room-unavailable" role="status">
-          <Camera aria-hidden="true" />
-          <p className="font-semibold text-white">3D room unavailable</p>
-          <p>This browser couldn&apos;t start WebGL. You can still open the terminal and review mission guidance.</p>
-        </div>
-      ) : <>
       {cameraStyle !== 'orbit' && (
         <>
           <div className="pointer-events-none absolute left-1/2 top-1/2 z-[9] h-4 w-4 -translate-x-1/2 -translate-y-1/2" aria-hidden="true">
@@ -3942,7 +3891,6 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       {toastMessage && (
         <div className="ops-panel room-toast" role="status"><span>{toastMessage}</span></div>
       )}
-      </>}
     </div>
   );
 };
