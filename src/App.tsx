@@ -3,6 +3,7 @@ import { NetworkSim } from './sim/core/network_sim';
 import { ALL_SCENARIOS, SCENARIO_M1 } from './sim/scenario/scenarios';
 import { ObjectiveState, ScenarioDef, SimSnapshot, TerminalTranscriptLine } from './sim/types';
 import { ServerRoom3D } from './world/ServerRoom3D';
+import { RackView2D } from './world/RackView2D';
 import { TerminalConsole } from './ui/TerminalConsole';
 import { MissionHud } from './ui/MissionHud';
 import { LogViewerThreatMap } from './ui/LogViewerThreatMap';
@@ -40,6 +41,8 @@ export const App: React.FC = () => {
   const [activeTerminalDevice, setActiveTerminalDevice] = useState<string | null>(null);
   const [terminalTranscripts, setTerminalTranscripts] = useState<Record<string, TerminalTranscriptLine[]>>({});
   const [selectedPort, setSelectedPort] = useState<string | null>(null);
+  const [roomView, setRoomView] = useState<'3d' | 'rack' | 'fallback'>('3d');
+  const handleRoomUnavailable = useCallback(() => setRoomView('fallback'), []);
   const [isLogViewerOpen, setIsLogViewerOpen] = useState(false);
   const [isCodeEditorOpen, setIsCodeEditorOpen] = useState(false);
   const [codeEditorInitialFile, setCodeEditorInitialFile] = useState('/var/www/login.php');
@@ -485,9 +488,13 @@ export const App: React.FC = () => {
     setSoundEnabled(!soundEnabled);
   };
 
+  const rackView = roomView !== '3d';
+
   return (
     <div className="game-shell">
       <GameToolbar
+        rackView={rackView}
+        onToggleRackView={() => setRoomView(rackView ? '3d' : 'rack')}
         soundEnabled={soundEnabled}
         terminalOpen={!!activeTerminalDevice}
         guideOpen={isHintModalOpen}
@@ -506,36 +513,48 @@ export const App: React.FC = () => {
         onSound={toggleAudio}
       />
 
-      {/* Main Viewport: 3D Server Room */}
       <main className="game-stage">
-        {/* Live Mission Objectives HUD */}
-        <MissionHud
-          key={missionRun}
-          scenario={currentScenario}
-          objectives={objectives}
-          debrief={sim.debriefView()?.debrief || currentScenario.debrief || 'All mission objectives were verified.'}
-          nextScenario={ALL_SCENARIOS[ALL_SCENARIOS.indexOf(currentScenario) + 1]}
-          onOpenReport={() => setIsLogViewerOpen(true)}
-          onOpenCodeEditor={() => setIsCodeEditorOpen(true)}
-          onOpenTerminal={handleOpenTerminal}
-          onSelectMission={loadScenario}
-          onRestartMission={handleRestartFreshMission}
-          isRestartBusy={isSessionBusy}
-        />
-        <ServerRoom3D
-          sim={sim}
-          scenarioId={currentScenarioId}
-          simRevision={simRevision}
-          onOpenTerminal={handleOpenTerminal}
-          selectedPort={selectedPort}
-          onSelectPort={setSelectedPort}
-          onOpenThreatMap={handleOpenThreatMap}
-          onOpenCodeEditor={(devAndPath) => {
-            const parts = devAndPath.split(':');
-            if (parts[1]) setCodeEditorInitialFile(parts[1]);
-            setIsCodeEditorOpen(true);
-          }}
-        />
+        <div className={rackView ? 'rack-stage-layout' : 'h-full'}>
+          <MissionHud
+            key={missionRun}
+            scenario={currentScenario}
+            objectives={objectives}
+            debrief={sim.debriefView()?.debrief || currentScenario.debrief || 'All mission objectives were verified.'}
+            nextScenario={ALL_SCENARIOS[ALL_SCENARIOS.indexOf(currentScenario) + 1]}
+            onOpenReport={() => setIsLogViewerOpen(true)}
+            onOpenCodeEditor={() => setIsCodeEditorOpen(true)}
+            onOpenTerminal={handleOpenTerminal}
+            onSelectMission={loadScenario}
+            onRestartMission={handleRestartFreshMission}
+            isRestartBusy={isSessionBusy}
+          />
+          {rackView ? (
+            <RackView2D
+              key={`rack-${missionRun}`}
+              sim={sim}
+              fallback={roomView === 'fallback'}
+              selectedPort={selectedPort}
+              onSelectPort={setSelectedPort}
+              onOpenTerminal={handleOpenTerminal}
+            />
+          ) : null}
+          <ServerRoom3D
+            active={!rackView}
+            sim={sim}
+            scenarioId={currentScenarioId}
+            simRevision={simRevision}
+            onOpenTerminal={handleOpenTerminal}
+            selectedPort={selectedPort}
+            onSelectPort={setSelectedPort}
+            onUnavailable={handleRoomUnavailable}
+            onOpenThreatMap={handleOpenThreatMap}
+            onOpenCodeEditor={(devAndPath) => {
+              const parts = devAndPath.split(':');
+              if (parts[1]) setCodeEditorInitialFile(parts[1]);
+              setIsCodeEditorOpen(true);
+            }}
+          />
+        </div>
 
         {/* SQLite Save / Restore Notification Pill */}
         <div className="game-notification" role="status">
