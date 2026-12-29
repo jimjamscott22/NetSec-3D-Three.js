@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { NetworkSim } from '../sim/core/network_sim';
 import { sounds } from '../utils/audio';
 import { toShortName } from '../sim/net/ifname';
@@ -1214,6 +1215,15 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
+    // Subtle procedural studio environment for metallic and ceramic surface highlights
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
+    scene.environment = envTarget.texture;
+    scene.environmentIntensity = 0.42;
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+
     // Shared player rig for first-person and over-the-shoulder exploration.
     const playerPosition = new THREE.Vector3(1.1, 0, 2.2);
     let playerYaw = 0;
@@ -1287,6 +1297,19 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     socWallGlow.position.set(0, 2.4, -2.85);
     scene.add(socWallGlow);
 
+    // Warm Human Workspace Accent Lights (desk lamp & coffee break station)
+    const deskLampLight = new THREE.PointLight(0xffcf96, 1.9, 4.2, 1.6);
+    deskLampLight.position.set(0.06, 1.18, 0.48);
+    scene.add(deskLampLight);
+
+    const breakAreaLight = new THREE.PointLight(0xffd7a8, 1.35, 5.2, 1.5);
+    breakAreaLight.position.set(3.25, 1.85, 0.92);
+    scene.add(breakAreaLight);
+
+    const whiteboardFillLight = new THREE.PointLight(0xe2e8f0, 1.15, 5.0, 1.5);
+    whiteboardFillLight.position.set(-3.7, 2.2, 0.15);
+    scene.add(whiteboardFillLight);
+
     // --- ENVIRONMENT ARCHITECTURE ---
     // Floor Tiles with reflective finish
     const floorGeo = new THREE.PlaneGeometry(16, 16);
@@ -1332,7 +1355,10 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       scene.add(panel2);
     }
 
-    const roomProps = createRoomProps();
+    const roomProps = createRoomProps({
+      hasSecondWorkstation,
+      maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
+    });
     scene.add(roomProps.group);
 
     // Wall SOC Threat Screen Frame
@@ -1502,7 +1528,85 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       mon.position.set(0, 1.15, -0.15);
       deskGroup.add(mon);
 
-      const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.39), new THREE.MeshBasicMaterial({ color: 0x10b981 }));
+      const screenCanvas = document.createElement('canvas');
+      screenCanvas.width = 512;
+      screenCanvas.height = 312;
+      const sctx = screenCanvas.getContext('2d');
+      let screenMat: THREE.MeshBasicMaterial;
+      if (sctx) {
+        sctx.fillStyle = '#08111d';
+        sctx.fillRect(0, 0, 512, 312);
+        // Top desktop status bar
+        sctx.fillStyle = '#111c2e';
+        sctx.fillRect(0, 0, 512, 26);
+        sctx.fillStyle = layout.accent;
+        sctx.font = 'bold 14px monospace';
+        sctx.fillText(`NETOPS WORKSTATION · ${deviceId}`, 12, 17);
+        sctx.fillStyle = '#94a3b8';
+        sctx.fillText('ETH0 UP · 1Gbps', 368, 17);
+        // Left terminal window
+        sctx.fillStyle = '#0c1829';
+        sctx.fillRect(14, 38, 296, 250);
+        sctx.strokeStyle = '#1e293b';
+        sctx.lineWidth = 2;
+        sctx.strokeRect(14, 38, 296, 250);
+        sctx.fillStyle = '#16253b';
+        sctx.fillRect(14, 38, 296, 22);
+        sctx.fillStyle = '#e2e8f0';
+        sctx.font = 'bold 12px monospace';
+        sctx.fillText(`ssh ops@${deviceId.toLowerCase()}`, 24, 53);
+        sctx.fillStyle = '#34d399';
+        sctx.font = '12px monospace';
+        const lines = [
+          '$ ip addr show eth0',
+          '  state UP qlen 1000',
+          '  inet 192.168.10.10/24',
+          '$ ping -c 3 192.168.10.1',
+          '64 bytes: icmp_seq=1 0.4ms',
+          '64 bytes: icmp_seq=2 0.3ms',
+          '64 bytes: icmp_seq=3 0.4ms',
+          '$ tail -n 3 /var/log/syslog',
+          'sshd: session opened ops',
+          'link: carrier ok on eth0',
+          '$ _',
+        ];
+        lines.forEach((line, idx) => sctx.fillText(line, 24, 80 + idx * 19));
+        // Right telemetry card
+        sctx.fillStyle = '#0c1829';
+        sctx.fillRect(322, 38, 176, 250);
+        sctx.strokeRect(322, 38, 176, 250);
+        sctx.fillStyle = '#cbd5e1';
+        sctx.font = 'bold 12px monospace';
+        sctx.fillText('LINK TELEMETRY', 334, 60);
+        sctx.fillStyle = '#0f2740';
+        sctx.fillRect(334, 72, 152, 92);
+        sctx.strokeStyle = layout.accent;
+        sctx.lineWidth = 2.5;
+        sctx.beginPath();
+        const wave = [140, 128, 134, 110, 122, 96, 108, 102, 118, 92, 106];
+        wave.forEach((wy, idx) => {
+          const wx = 340 + idx * 14;
+          if (idx === 0) sctx.moveTo(wx, wy);
+          else sctx.lineTo(wx, wy);
+        });
+        sctx.stroke();
+        sctx.fillStyle = '#94a3b8';
+        sctx.font = '11px monospace';
+        sctx.fillText('RACK A TEMP: 21.2 C', 334, 192);
+        sctx.fillText('UPS LOAD:    38%', 334, 214);
+        sctx.fillText('PKT LOSS:    0.0%', 334, 236);
+        sctx.fillStyle = '#34d399';
+        sctx.fillText('STATUS: NOMINAL', 334, 266);
+
+        const screenTex = new THREE.CanvasTexture(screenCanvas);
+        screenTex.colorSpace = THREE.SRGBColorSpace;
+        screenTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        screenMat = new THREE.MeshBasicMaterial({ map: screenTex, toneMapped: false });
+        towerBadges.push(screenMat);
+      } else {
+        screenMat = new THREE.MeshBasicMaterial({ color: 0x10b981 });
+      }
+      const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.39), screenMat);
       screen.position.set(0, 1.15, -0.12);
       deskGroup.add(screen);
 
@@ -2735,6 +2839,8 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         material.dispose();
       }
       roomProps.dispose();
+      envTarget.dispose();
+      scene.environment = null;
       sceneRef.current = null;
       cameraRef.current = null;
       rendererRef.current = null;
