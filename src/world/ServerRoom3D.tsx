@@ -1224,6 +1224,15 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     roomEnv.dispose();
     pmremGenerator.dispose();
 
+    // Subtle procedural studio environment for metallic and ceramic surface highlights
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
+    scene.environment = envTarget.texture;
+    scene.environmentIntensity = 0.42;
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+
     // Shared player rig for first-person and over-the-shoulder exploration.
     const playerPosition = new THREE.Vector3(1.1, 0, 2.2);
     let playerYaw = 0;
@@ -1296,6 +1305,19 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     const socWallGlow = new THREE.PointLight(0x0284c7, 3.8, 8);
     socWallGlow.position.set(0, 2.4, -2.85);
     scene.add(socWallGlow);
+
+    // Warm Human Workspace Accent Lights (desk lamp & coffee break station)
+    const deskLampLight = new THREE.PointLight(0xffcf96, 1.9, 4.2, 1.6);
+    deskLampLight.position.set(0.06, 1.18, 0.48);
+    scene.add(deskLampLight);
+
+    const breakAreaLight = new THREE.PointLight(0xffd7a8, 1.35, 5.2, 1.5);
+    breakAreaLight.position.set(3.25, 1.85, 0.92);
+    scene.add(breakAreaLight);
+
+    const whiteboardFillLight = new THREE.PointLight(0xe2e8f0, 1.15, 5.0, 1.5);
+    whiteboardFillLight.position.set(-3.7, 2.2, 0.15);
+    scene.add(whiteboardFillLight);
 
     // Warm Human Workspace Accent Lights (desk lamp & coffee break station)
     const deskLampLight = new THREE.PointLight(0xffcf96, 1.9, 4.2, 1.6);
