@@ -47,8 +47,8 @@ Missions unlock in order when the preceding mission is verified.
 
 | To… | Use… |
 | --- | --- |
-| Find a device | Choose a preset from **Room camera** (for example, **Rack A**, **Rear servicing**, or **Desk 1**). Toggle **Equipment labels** to identify hardware. |
-| Look around | Drag the room to orbit or look. In orbit view, scroll to zoom. In first- or third-person view, move with `WASD`, the arrow keys, or the on-screen touch controls. Hold `Shift` to move faster on a keyboard. |
+| Find a device | Choose a station from **Room camera** (for example, **Rack A**, **Rear servicing**, or **Desk 1**) to snap directly into view. Toggle **Equipment labels** to identify hardware. |
+| Walk & look around | The lab opens in **First person** (switchable to **Third person** or **Orbit / Studio** anytime). Move with `WASD`, arrow keys, or the on-screen touch D-pad (`Shift` to walk briskly). Drag to look or click the crosshair button for Pointer Lock free-look (`Esc` to unlock). Use `Q`/`E` for side-to-side sway, hold `Alt` for head-only twists, and press `F` (or click lab hardware) to outstretch your arms. |
 | Open a console | Click or tap a mission device, use the console button in the mission panel, or select **Terminal** in the toolbar and choose a device. |
 | Patch a cable | Select one free port, then another, while a spare cable is available. Select the first port again to cancel. Locked links can’t be unplugged. |
 | Use the terminal | Press `Enter` to run a command, `↑`/`↓` for history, and `Tab` for completion. On routers and switches, `?` shows IOS-style help. |

@@ -10,9 +10,24 @@ import {
   roomOrbitFov, roomOverview, PORTRAIT_ROOM_SHIFT, RACK_LAYOUT, type RackName,
 } from './rackPresentation';
 import { createRoomProps, type RoomPropId, type RoomPropModalKind } from './roomProps';
+import {
+  applyLookDelta,
+  createLabWalkState,
+  DEFAULT_WALK_SPAWN,
+  getLabColliders,
+  getWalkStationSnap,
+  snapWalkState,
+  stepLabWalk,
+  triggerArmReach,
+  WALK_CONSTANTS,
+  type CameraViewStyle,
+  type LabStationPreset,
+} from './labWalkController';
+import { createTechnicianRig } from './technicianRig';
 import { RoomPropInspectorDialog } from '../ui/RoomPropInspectorDialog';
 import {
   Camera,
+  Crosshair,
   Layers,
   Palette,
   Terminal,
@@ -506,11 +521,12 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   const [selectedCableKey, setSelectedCableKey] = useState<string | null>(null);
   const [customHexInput, setCustomHexInput] = useState<string>('#00e5ff');
 
-  // UI Dock state
+  // UI Dock & Camera state (default to First-Person walking in the lab)
   const [isDockCollapsed, setIsDockCollapsed] = useState(true);
   const [activeDockTab, setActiveDockTab] = useState<'cables' | 'chassis' | 'catalog' | 'cameras'>('chassis');
-  const [cameraStyle, setCameraStyle] = useState<'orbit' | 'firstPerson' | 'thirdPerson'>('orbit');
-  const [cameraPreset, setActiveCameraPreset] = useState('overview');
+  const [cameraStyle, setCameraStyle] = useState<CameraViewStyle>('firstPerson');
+  const [cameraPreset, setActiveCameraPreset] = useState<string>('firstPerson');
+  const [isPointerLocked, setIsPointerLocked] = useState(false);
   const [focusedEquipmentId, setFocusedEquipmentId] = useState('');
   const inspectedRack = cameraPreset === 'rack_a' ? 'Rack A' : cameraPreset === 'rack_b' ? 'Rack B' : null;
   const primaryWorkstationId = sim.devices.has('SOC-PC') ? 'SOC-PC' : sim.devices.has('PC-1') ? 'PC-1' : 'PC-A';
@@ -528,6 +544,10 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   const equipmentLabelsVisibleRef = useRef(false);
   const equipmentLabelTargetsRef = useRef<Map<string, EquipmentLabelTarget>>(new Map());
   const equipmentLabelElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  // Human-scale walking, head-twist, and arm-reach imperative state
+  const walkStateRef = useRef(createLabWalkState(DEFAULT_WALK_SPAWN));
+  const snapPendingRef = useRef(true);
 
   // Three.js instances refs
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -561,7 +581,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   >(new Map());
   const clickableMeshesRef = useRef<Array<{ id: string; mesh: THREE.Mesh; type: 'device' | 'rackUnit' | 'cable' | 'drive' | 'powerBtn' | 'psu'; meta?: any }>>([]);
 
-  // Camera animation target
+  // Camera animation target (used in Orbit mode)
   const [initialCameraTarget] = useState(roomOverview);
   const cameraTargetRef = useRef(initialCameraTarget);
 
@@ -572,34 +592,103 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     }, 3500);
   }, []);
 
-  const setViewingStyle = (style: 'orbit' | 'firstPerson' | 'thirdPerson') => {
+  const releasePointerLock = useCallback(() => {
+    if (typeof document !== 'undefined' && document.pointerLockElement === mountRef.current) {
+      document.exitPointerLock?.();
+    }
+  }, []);
+
+  const togglePointerLock = useCallback(() => {
+    const container = mountRef.current;
+    if (!container || cameraStyle === 'orbit') return;
+    sounds.playKeyClick();
+    if (document.pointerLockElement === container) {
+      document.exitPointerLock?.();
+    } else {
+      try {
+        const result = container.requestPointerLock?.() as unknown as Promise<void> | undefined;
+        if (result && typeof result.catch === 'function') {
+          result.catch(() => {});
+        }
+      } catch {
+        // Ignore if browser/iframe disallows pointer lock
+      }
+    }
+  }, [cameraStyle]);
+
+  // Keep in-hand patch plug synced with selected port & chosen jacket color
+  useEffect(() => {
+    const reach = walkStateRef.current.reach;
+    reach.holdingCable = Boolean(selectedPort);
+    const activeHex = CABLE_COLORS.find((c) => c.css === activeCableColor)?.hex ?? 0x2563eb;
+    reach.cableColorHex = activeHex;
+  }, [selectedPort, activeCableColor]);
+
+  // Exit pointer lock cleanly if a prop modal opens
+  useEffect(() => {
+    if (activePropModal) releasePointerLock();
+  }, [activePropModal, releasePointerLock]);
+
+  const reachTowardUnit = useCallback((unitId: string) => {
+    const unitData = unitGroupsRef.current.get(unitId);
+    if (unitData) {
+      const worldPos = new THREE.Vector3();
+      unitData.group.getWorldPosition(worldPos);
+      triggerArmReach(walkStateRef.current, { worldTarget: worldPos, duration: 0.72 });
+    } else {
+      triggerArmReach(walkStateRef.current, { duration: 0.65 });
+    }
+  }, []);
+
+  const setViewingStyle = (style: CameraViewStyle) => {
     sounds.playKeyClick();
     setCameraStyle(style);
     setFocusedEquipmentId('');
     setActiveCameraPreset(style === 'orbit' ? 'overview' : style);
     if (liveRef.current) liveRef.current.cameraStyle = style;
+    snapPendingRef.current = true;
 
     if (style === 'orbit') {
+      releasePointerLock();
       cameraTargetRef.current = roomOverview();
     }
   };
 
-  // Camera view preset handler
-  const setCameraPreset = (preset: 'overview' | 'rack_a' | 'rack_b' | 'rear' | 'kvm' | 'desk_1' | 'desk_2' | 'soc') => {
+  // Camera view preset handler — snaps immediately into view.
+  const setCameraPreset = (preset: LabStationPreset) => {
     sounds.playKeyClick();
-    setCameraStyle('orbit');
-    setActiveCameraPreset(preset);
     setFocusedEquipmentId('');
-    if (liveRef.current) liveRef.current.cameraStyle = 'orbit';
+    snapPendingRef.current = true;
 
     if (preset === 'overview') {
+      releasePointerLock();
+      setCameraStyle('orbit');
+      setActiveCameraPreset('overview');
+      if (liveRef.current) liveRef.current.cameraStyle = 'orbit';
       cameraTargetRef.current = roomOverview();
-    } else if (preset === 'rack_a' || preset === 'rack_b') {
-      const rack = preset === 'rack_a' ? 'Rack A' : 'Rack B';
-      setSelectedRack(rack);
-      cameraTargetRef.current = frontRackView(rack);
+      return;
+    }
+
+    const nextRack: RackName = preset === 'rack_a' ? 'Rack A' : preset === 'rack_b' ? 'Rack B' : selectedRack;
+    if (preset === 'rack_a' || preset === 'rack_b') {
+      setSelectedRack(nextRack);
+    }
+    setActiveCameraPreset(preset);
+
+    // Stay in First/Third Person and snap the technician cleanly right in front of the station.
+    if (cameraStyle !== 'orbit') {
+      snapWalkState(
+        walkStateRef.current,
+        getWalkStationSnap(preset, { selectedRack: nextRack, hasSecondWorkstation }),
+      );
+      return;
+    }
+
+    // Orbit mode: snap studio camera directly to the station vantage.
+    if (preset === 'rack_a' || preset === 'rack_b') {
+      cameraTargetRef.current = frontRackView(nextRack);
     } else if (preset === 'rear') {
-      cameraTargetRef.current = rearRackView(selectedRack);
+      cameraTargetRef.current = rearRackView(nextRack);
     } else if (preset === 'kvm') {
       cameraTargetRef.current = {
         pos: new THREE.Vector3(-1.4, 2.75, 0.95),
@@ -620,12 +709,29 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     sounds.playKeyClick();
     setFocusedEquipmentId(unit?.id ?? '');
     if (unit) setSelectedUnitId(unit.id);
+    snapPendingRef.current = true;
+
+    if (cameraStyle !== 'orbit') {
+      const preset: LabStationPreset = rack === 'Rack A' ? 'rack_a' : 'rack_b';
+      snapWalkState(
+        walkStateRef.current,
+        getWalkStationSnap(preset, {
+          selectedRack: rack,
+          hasSecondWorkstation,
+          unitRack: unit ? rack : undefined,
+          unitY: unit?.y,
+        }),
+      );
+      return;
+    }
+
     cameraTargetRef.current = unit ? rackUnitView(rack, unit.y) : frontRackView(rack);
   };
 
   // Toggle sliding out an equipment chassis
   const toggleSlideChassis = (unitId: string) => {
     sounds.playRailSlide();
+    reachTowardUnit(unitId);
     setSlidOutUnitIds((prev) => {
       const isOut = prev.includes(unitId);
       const next = isOut ? prev.filter((id) => id !== unitId) : [...prev, unitId];
@@ -637,6 +743,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   // Toggle Chassis Top Lid / Cover
   const toggleLid = (unitId: string) => {
     sounds.playLatchClick();
+    reachTowardUnit(unitId);
     setLidOpenUnits((prev) => {
       const isOpen = prev.includes(unitId);
       const next = isOpen ? prev.filter((id) => id !== unitId) : [...prev, unitId];
@@ -648,6 +755,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   // Toggle Power State of Chassis
   const toggleChassisPower = (unitId: string) => {
     sounds.playSwitchClick();
+    reachTowardUnit(unitId);
     setPowerOffUnits((prev) => {
       const isOff = prev.includes(unitId);
       const next = isOff ? prev.filter((id) => id !== unitId) : [...prev, unitId];
@@ -659,6 +767,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   // Toggle Hot-Swap Drive Tray Ejection
   const toggleDriveEject = (unitId: string, driveIdx: number) => {
     sounds.playLatchClick();
+    reachTowardUnit(unitId);
     setEjectedDrives((prev) => {
       const currentList = prev[unitId] || [];
       const isEjected = currentList.includes(driveIdx);
@@ -675,6 +784,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   // Toggle Hot-Swap Redundant Power Supply (PSU) Ejection
   const togglePsuEject = (unitId: string, psuIdx: number) => {
     sounds.playLatchClick();
+    reachTowardUnit(unitId);
     setEjectedPsus((prev) => {
       const currentList = prev[unitId] || [];
       const isEjected = currentList.includes(psuIdx);
@@ -1188,12 +1298,27 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     frameRoom(width, height);
     if (!hasSecondWorkstation && liveRef.current.cameraPreset === 'desk_2') {
       cameraTargetRef.current = roomOverview();
-      setActiveCameraPreset('overview');
+      snapWalkState(walkStateRef.current, DEFAULT_WALK_SPAWN);
+      setActiveCameraPreset(liveRef.current.cameraStyle === 'orbit' ? 'overview' : liveRef.current.cameraStyle);
     }
     camera.fov = targetFov();
     camera.updateProjectionMatrix();
-    camera.position.copy(cameraTargetRef.current.pos);
-    camera.lookAt(cameraTargetRef.current.lookAt);
+    scene.add(camera);
+    const initWalk = walkStateRef.current;
+    if ((liveRef.current?.cameraStyle ?? 'firstPerson') === 'orbit') {
+      camera.position.copy(cameraTargetRef.current.pos);
+      camera.lookAt(cameraTargetRef.current.lookAt);
+    } else {
+      const initYaw = initWalk.bodyYaw + initWalk.headYawOffset;
+      const initCos = Math.cos(initWalk.headPitch);
+      camera.position.set(initWalk.x, WALK_CONSTANTS.EYE_HEIGHT, initWalk.z);
+      camera.lookAt(
+        initWalk.x + Math.sin(initYaw) * initCos,
+        WALK_CONSTANTS.EYE_HEIGHT + Math.sin(initWalk.headPitch),
+        initWalk.z - Math.cos(initYaw) * initCos,
+      );
+    }
+    snapPendingRef.current = true;
     cameraRef.current = camera;
 
     // WebGL Renderer
@@ -1227,51 +1352,12 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     roomEnv.dispose();
     pmremGenerator.dispose();
 
-    // Shared player rig for first-person and over-the-shoulder exploration.
-    const playerPosition = new THREE.Vector3(1.1, 0, 2.2);
-    let playerYaw = 0;
-    let playerPitch = -0.08;
-    let thirdPersonDistance = 2.35;
+    // Articulated human technician rig (1P outstretching arms + 3P head-twist/walking avatar) & room colliders.
     const pressedKeys = new Set<string>();
-    const playerAvatar = new THREE.Group();
-    playerAvatar.position.copy(playerPosition);
-    playerAvatar.visible = false;
-
-    const suitMaterial = new THREE.MeshStandardMaterial({ color: 0x172033, roughness: 0.72, metalness: 0.18 });
-    const accentMaterial = new THREE.MeshStandardMaterial({
-      color: 0x22d3ee,
-      emissive: 0x0e7490,
-      emissiveIntensity: 0.75,
-      roughness: 0.35,
-    });
-    const skinMaterial = new THREE.MeshStandardMaterial({ color: 0xd6a47b, roughness: 0.88 });
-
-    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.58, 6, 12), suitMaterial);
-    torso.position.y = 1.05;
-    torso.castShadow = true;
-    playerAvatar.add(torso);
-
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.19, 18, 14), skinMaterial);
-    head.position.y = 1.68;
-    head.castShadow = true;
-    playerAvatar.add(head);
-
-    for (const x of [-0.12, 0.12]) {
-      const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.55, 4, 8), suitMaterial);
-      leg.position.set(x, 0.42, 0);
-      leg.castShadow = true;
-      playerAvatar.add(leg);
-    }
-
-    const backpack = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.46, 0.14), suitMaterial);
-    backpack.position.set(0, 1.08, 0.2);
-    backpack.castShadow = true;
-    playerAvatar.add(backpack);
-
-    const statusStrip = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.035, 0.018), accentMaterial);
-    statusStrip.position.set(0, 1.17, 0.278);
-    playerAvatar.add(statusStrip);
-    scene.add(playerAvatar);
+    const labColliders = getLabColliders(hasSecondWorkstation);
+    const technicianRig = createTechnicianRig();
+    scene.add(technicianRig.thirdPersonGroup);
+    camera.add(technicianRig.firstPersonGroup);
 
     // Lighting Rig (Key, Fill, Rim)
     const ambientLight = new THREE.AmbientLight(0x2a3648, 1.6);
@@ -2202,16 +2288,14 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
 
     liveRef.current.updateCablesAndLeds();
 
-    // Raycaster for mouse interaction
+    // Raycaster for mouse & crosshair interaction
     const raycaster = new THREE.Raycaster();
     const mouse = new THREE.Vector2();
     const reducedMotionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    let lastLockedHoverMs = 0;
 
-    const handleMouseMove = (event: MouseEvent) => {
-      const rect = container.getBoundingClientRect();
-      mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-      mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-
+    const runHoverRaycast = (ndcX: number, ndcY: number) => {
+      mouse.set(ndcX, ndcY);
       raycaster.setFromCamera(mouse, camera);
 
       // 1. Port sockets hover
@@ -2307,13 +2391,31 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       container.style.cursor = 'default';
     };
 
-    const handleClick = (event: MouseEvent) => {
-      // Ignore the click that ends an orbit drag.
-      if (dragDistance > 6) return;
-      const rect = container.getBoundingClientRect();
-      mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-      mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    const handleMouseMove = (event: MouseEvent) => {
+      const activeCameraStyle = liveRef.current?.cameraStyle ?? 'firstPerson';
+      if (document.pointerLockElement === container && activeCameraStyle !== 'orbit') {
+        applyLookDelta(
+          walkStateRef.current,
+          event.movementX * 0.0024,
+          -event.movementY * 0.0022,
+          pressedKeys.has('alt'),
+        );
+        const now = performance.now();
+        if (now - lastLockedHoverMs >= 45) {
+          lastLockedHoverMs = now;
+          runHoverRaycast(0, 0);
+        }
+        return;
+      }
 
+      const rect = container.getBoundingClientRect();
+      const ndcX = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      const ndcY = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+      runHoverRaycast(ndcX, ndcY);
+    };
+
+    const interactAtNdc = (ndcX: number, ndcY: number) => {
+      mouse.set(ndcX, ndcY);
       raycaster.setFromCamera(mouse, camera);
 
       // Check Port Click for cabling
@@ -2323,6 +2425,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         const hitMesh = portHits[0].object as THREE.Mesh;
         const found = markers.find((m) => m.mesh === hitMesh);
         if (found) {
+          triggerArmReach(walkStateRef.current, { worldTarget: portHits[0].point, duration: 0.72 });
           liveRef.current.handlePortClick(found);
           return;
         }
@@ -2335,6 +2438,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         const hitMesh = cableHits[0].object as THREE.Mesh;
         const found = cableMeshesRef.current.find((c) => c.mesh === hitMesh);
         if (found) {
+          triggerArmReach(walkStateRef.current, { worldTarget: cableHits[0].point, duration: 0.68 });
           sounds.playKeyClick();
           setSelectedCableKey(found.linkKey);
           setActiveDockTab('cables');
@@ -2350,6 +2454,8 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         const hitMesh = devHits[0].object as THREE.Mesh;
         const found = clickableMeshesRef.current.find((c) => c.mesh === hitMesh);
         if (found) {
+          triggerArmReach(walkStateRef.current, { worldTarget: devHits[0].point, duration: 0.72 });
+
           if (found.type === 'drive') {
             liveRef.current.toggleDriveEject(found.meta.unitId, found.meta.driveIdx);
             return;
@@ -2382,6 +2488,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
           }
 
           if (found.type === 'device' && sim.devices.has(found.id)) {
+            releasePointerLock();
             liveRef.current.onOpenTerminal(found.id);
           }
           return;
@@ -2398,6 +2505,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         const hitMesh = rackHits[0].object as THREE.Mesh;
         for (const [rackName, list] of rackFrameMeshesRef.current.entries()) {
           if (list.includes(hitMesh)) {
+            triggerArmReach(walkStateRef.current, { worldTarget: rackHits[0].point, duration: 0.62 });
             sounds.playKeyClick();
             setSelectedRack(rackName);
             showToast(
@@ -2417,6 +2525,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         const propId = propHits[0].object.userData.roomPropId as RoomPropId | undefined;
         const prop = roomProps.interactives.find((item) => item.id === propId);
         if (prop) {
+          triggerArmReach(walkStateRef.current, { worldTarget: propHits[0].point, duration: 0.72 });
           const reducedMotion = reducedMotionQuery?.matches ?? false;
           const result = roomProps.trigger(prop.id, { reducedMotion });
 
@@ -2428,8 +2537,10 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
 
           if (result.message) showToast(result.message);
           if (result.action === 'inspect' && result.modal) {
+            releasePointerLock();
             setActivePropModal(result.modal);
           } else if (result.action === 'console') {
+            releasePointerLock();
             const preferredOrder = ['S1', 'R1', 'WEB1', primaryWorkstationId];
             const targetDeviceId =
               preferredOrder.find((id) => sim.devices.has(id)) ?? Array.from(sim.devices.keys())[0];
@@ -2447,10 +2558,25 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       // Check Wall Monitor click
       const socHits = raycaster.intersectObject(socScreen);
       if (socHits.length > 0 && liveRef.current.onOpenThreatMap) {
+        triggerArmReach(walkStateRef.current, { worldTarget: socHits[0].point, duration: 0.6 });
+        releasePointerLock();
         sounds.playKeyClick();
         liveRef.current.onOpenThreatMap();
         return;
       }
+    };
+
+    const handleClick = (event: MouseEvent) => {
+      if (document.pointerLockElement === container) {
+        interactAtNdc(0, 0);
+        return;
+      }
+      // Ignore the click that ends an orbit or look drag.
+      if (dragDistance > 6) return;
+      const rect = container.getBoundingClientRect();
+      const ndcX = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      const ndcY = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+      interactAtNdc(ndcX, ndcY);
     };
 
     container.addEventListener('mousemove', handleMouseMove);
@@ -2463,6 +2589,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     let dragDistance = 0;
 
     const handlePointerDown = (e: PointerEvent) => {
+      if (document.pointerLockElement === container) return;
       if (e.button !== 0 || !e.isPrimary || dragPointer !== null) return;
       dragPointer = e.pointerId;
       dragDistance = 0;
@@ -2481,6 +2608,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     };
 
     const handlePointerDrag = (e: PointerEvent) => {
+      if (document.pointerLockElement === container) return;
       if (dragPointer !== e.pointerId) return;
       const deltaX = e.clientX - prevMouseX;
       const deltaY = e.clientY - prevMouseY;
@@ -2488,7 +2616,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       prevMouseX = e.clientX;
       prevMouseY = e.clientY;
 
-      const activeCameraStyle = liveRef.current?.cameraStyle ?? 'orbit';
+      const activeCameraStyle = liveRef.current?.cameraStyle ?? 'firstPerson';
       if (activeCameraStyle === 'orbit') {
         const target = cameraTargetRef.current;
         const offset = target.pos.clone().sub(target.lookAt);
@@ -2500,14 +2628,18 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         offset.setFromSpherical(spherical);
         target.pos.copy(target.lookAt).add(offset);
       } else {
-        playerYaw -= deltaX * 0.0045;
-        playerPitch = THREE.MathUtils.clamp(playerPitch - deltaY * 0.0035, -0.72, 0.65);
+        applyLookDelta(
+          walkStateRef.current,
+          -deltaX * 0.0045,
+          -deltaY * 0.0035,
+          pressedKeys.has('alt'),
+        );
       }
     };
 
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const activeCameraStyle = liveRef.current?.cameraStyle ?? 'orbit';
+      const activeCameraStyle = liveRef.current?.cameraStyle ?? 'firstPerson';
       if (activeCameraStyle === 'orbit') {
         const target = cameraTargetRef.current;
         const dir = target.pos.clone().sub(target.lookAt).normalize();
@@ -2515,7 +2647,20 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         const newDist = Math.max(1.1, Math.min(9.5, dist + e.deltaY * 0.0045));
         target.pos.copy(target.lookAt).add(dir.multiplyScalar(newDist));
       } else if (activeCameraStyle === 'thirdPerson') {
-        thirdPersonDistance = THREE.MathUtils.clamp(thirdPersonDistance + e.deltaY * 0.0025, 1.5, 3.8);
+        walkStateRef.current.thirdPersonDistance = THREE.MathUtils.clamp(
+          walkStateRef.current.thirdPersonDistance + e.deltaY * 0.0025,
+          WALK_CONSTANTS.MIN_THIRD_PERSON_DIST,
+          WALK_CONSTANTS.MAX_THIRD_PERSON_DIST,
+        );
+      }
+    };
+
+    const handlePointerLockChange = () => {
+      const locked = document.pointerLockElement === container;
+      setIsPointerLocked(locked);
+      if (locked) {
+        releaseDrag();
+        runHoverRaycast(0, 0);
       }
     };
 
@@ -2524,13 +2669,37 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       return !!element && (element.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(element.tagName));
     };
 
-    const movementKeys = new Set(['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift']);
+    const movementKeys = new Set([
+      'w',
+      'a',
+      's',
+      'd',
+      'arrowup',
+      'arrowdown',
+      'arrowleft',
+      'arrowright',
+      'shift',
+      'q',
+      'e',
+      'alt',
+      'f',
+    ]);
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isTypingTarget(e.target) || document.querySelector('dialog[open]') || (liveRef.current?.cameraStyle ?? 'orbit') === 'orbit') return;
+      if (
+        e.defaultPrevented ||
+        isTypingTarget(e.target) ||
+        document.querySelector('dialog[open]') ||
+        (liveRef.current?.cameraStyle ?? 'firstPerson') === 'orbit'
+      ) {
+        return;
+      }
       const key = e.key.toLowerCase();
       if (movementKeys.has(key)) {
         e.preventDefault();
         pressedKeys.add(key);
+        if (key === 'f') {
+          triggerArmReach(walkStateRef.current, { side: 'both', worldTarget: null, duration: 0.45 });
+        }
       }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
@@ -2548,10 +2717,24 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     container.addEventListener('lostpointercapture', handlePointerEnd);
     container.addEventListener('pointermove', handlePointerDrag);
     container.addEventListener('wheel', handleWheel, { passive: false });
+    document.addEventListener('pointerlockchange', handlePointerLockChange);
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleWindowBlur);
     document.addEventListener('visibilitychange', handleWindowBlur);
+
+    // Pre-allocated scratch vectors for zero-GC animation ticks
+    const _orbitLook = new THREE.Vector3();
+    const _tpPos = new THREE.Vector3();
+    const _walkInput = {
+      forward: 0,
+      right: 0,
+      sprint: false,
+      peek: 0,
+      headTwistOnly: false,
+      manualReach: false,
+      reducedMotion: false,
+    };
 
     // Animation & Kinematics Loop
     let animId: number;
@@ -2560,72 +2743,83 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     const animate = () => {
       animId = requestAnimationFrame(animate);
       const delta = Math.min(clock.getDelta(), 0.05);
-      const activeCameraStyle = liveRef.current?.cameraStyle ?? 'orbit';
+      const activeCameraStyle: CameraViewStyle = liveRef.current?.cameraStyle ?? 'firstPerson';
+      const reducedMotion = reducedMotionQuery?.matches ?? false;
+      const walkState = walkStateRef.current;
 
+      let forwardInput = 0;
+      let rightInput = 0;
       if (activeCameraStyle !== 'orbit') {
-        let forwardInput = Number(pressedKeys.has('w') || pressedKeys.has('arrowup')) - Number(pressedKeys.has('s') || pressedKeys.has('arrowdown'));
-        let rightInput = Number(pressedKeys.has('d') || pressedKeys.has('arrowright')) - Number(pressedKeys.has('a') || pressedKeys.has('arrowleft'));
+        forwardInput = Number(pressedKeys.has('w') || pressedKeys.has('arrowup')) - Number(pressedKeys.has('s') || pressedKeys.has('arrowdown'));
+        rightInput = Number(pressedKeys.has('d') || pressedKeys.has('arrowright')) - Number(pressedKeys.has('a') || pressedKeys.has('arrowleft'));
         for (const direction of touchDirections.current.values()) {
           if (direction === 'arrowup') forwardInput++;
           else if (direction === 'arrowdown') forwardInput--;
           else if (direction === 'arrowleft') rightInput--;
           else if (direction === 'arrowright') rightInput++;
         }
-        const flatForward = new THREE.Vector3(Math.sin(playerYaw), 0, -Math.cos(playerYaw));
-        const flatRight = new THREE.Vector3(Math.cos(playerYaw), 0, Math.sin(playerYaw));
-        const movement = flatForward.multiplyScalar(forwardInput).add(flatRight.multiplyScalar(rightInput));
-
-        if (movement.lengthSq() > 0) {
-          const speed = pressedKeys.has('shift') ? 3.4 : 2.15;
-          movement.normalize().multiplyScalar(speed * delta);
-          playerPosition.add(movement);
-          playerPosition.x = THREE.MathUtils.clamp(playerPosition.x, -4.45, 4.45);
-          playerPosition.z = THREE.MathUtils.clamp(playerPosition.z, -2.7, 4.4);
-        }
       }
 
-      playerAvatar.position.copy(playerPosition);
-      playerAvatar.rotation.y = -playerYaw;
-      playerAvatar.visible = activeCameraStyle === 'thirdPerson';
+      _walkInput.forward = forwardInput;
+      _walkInput.right = rightInput;
+      _walkInput.sprint = activeCameraStyle !== 'orbit' && pressedKeys.has('shift');
+      _walkInput.peek = activeCameraStyle !== 'orbit' ? Number(pressedKeys.has('e')) - Number(pressedKeys.has('q')) : 0;
+      _walkInput.headTwistOnly = activeCameraStyle !== 'orbit' && pressedKeys.has('alt');
+      _walkInput.manualReach = activeCameraStyle !== 'orbit' && pressedKeys.has('f');
+      _walkInput.reducedMotion = reducedMotion;
+
+      const walkStep = stepLabWalk(walkState, _walkInput, delta, labColliders);
 
       if (cameraRef.current) {
         const cam = cameraRef.current;
         const desiredFov = targetFov();
-        if (Math.abs(cam.fov - desiredFov) > 0.01) {
-          cam.fov = THREE.MathUtils.damp(cam.fov, desiredFov, 9, delta);
+        if (snapPendingRef.current) {
+          cam.fov = desiredFov;
+          cam.updateProjectionMatrix();
+        } else if (Math.abs(cam.fov - desiredFov) > 0.01) {
+          cam.fov = THREE.MathUtils.damp(cam.fov, desiredFov, 12, delta);
           cam.updateProjectionMatrix();
         }
 
         if (activeCameraStyle === 'orbit') {
           const target = cameraTargetRef.current;
-          cam.position.lerp(target.pos, 1 - Math.exp(-5 * delta));
-          const currentLookAt = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion).add(cam.position);
-          currentLookAt.lerp(target.lookAt, 1 - Math.exp(-5 * delta));
-          cam.lookAt(currentLookAt);
-        } else {
-          const cosPitch = Math.cos(playerPitch);
-          const lookDirection = new THREE.Vector3(
-            Math.sin(playerYaw) * cosPitch,
-            Math.sin(playerPitch),
-            -Math.cos(playerYaw) * cosPitch
-          ).normalize();
-          const eyePosition = playerPosition.clone().add(new THREE.Vector3(0, 1.62, 0));
-
-          if (activeCameraStyle === 'firstPerson') {
-            cam.position.lerp(eyePosition, 1 - Math.exp(-16 * delta));
-            cam.lookAt(eyePosition.clone().add(lookDirection));
+          cam.up.set(0, 1, 0);
+          if (snapPendingRef.current) {
+            cam.position.copy(target.pos);
+            cam.lookAt(target.lookAt);
+            snapPendingRef.current = false;
           } else {
-            const horizontalForward = new THREE.Vector3(Math.sin(playerYaw), 0, -Math.cos(playerYaw));
-            const desiredPosition = playerPosition
-              .clone()
-              .addScaledVector(horizontalForward, -thirdPersonDistance)
-              .add(new THREE.Vector3(0, 1.78, 0));
-            const desiredLookAt = playerPosition.clone().add(new THREE.Vector3(0, 1.25, 0)).addScaledVector(lookDirection, 1.15);
-            cam.position.lerp(desiredPosition, 1 - Math.exp(-10 * delta));
-            cam.lookAt(desiredLookAt);
+            cam.position.lerp(target.pos, 1 - Math.exp(-9 * delta));
+            _orbitLook.set(0, 0, -1).applyQuaternion(cam.quaternion).add(cam.position);
+            _orbitLook.lerp(target.lookAt, 1 - Math.exp(-9 * delta));
+            cam.lookAt(_orbitLook);
           }
+        } else if (activeCameraStyle === 'firstPerson') {
+          cam.up.set(0, 1, 0);
+          cam.position.set(walkStep.eyeX, walkStep.eyeY, walkStep.eyeZ);
+          cam.lookAt(
+            walkStep.eyeX + walkStep.lookDirX,
+            walkStep.eyeY + walkStep.lookDirY,
+            walkStep.eyeZ + walkStep.lookDirZ,
+          );
+          if (Math.abs(walkStep.roll) > 1e-4) {
+            cam.rotateZ(walkStep.roll);
+          }
+          snapPendingRef.current = false;
+        } else {
+          cam.up.set(0, 1, 0);
+          _tpPos.set(walkStep.thirdPersonPosX, walkStep.thirdPersonPosY, walkStep.thirdPersonPosZ);
+          if (snapPendingRef.current) {
+            cam.position.copy(_tpPos);
+            snapPendingRef.current = false;
+          } else {
+            cam.position.lerp(_tpPos, 1 - Math.exp(-14 * delta));
+          }
+          cam.lookAt(walkStep.thirdPersonLookX, walkStep.thirdPersonLookY, walkStep.thirdPersonLookZ);
         }
       }
+
+      technicianRig.update(walkState, walkStep, activeCameraStyle, delta);
 
       // Smooth diagnostic room dimming & neon pulsing
       const diagActive = Boolean(liveRef.current.isDiagnosticMode);
@@ -2637,7 +2831,6 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       ceilingFillLight.intensity = THREE.MathUtils.damp(ceilingFillLight.intensity, diagActive ? 0.75 : 2.2, 6, delta);
 
       const elapsed = clock.elapsedTime;
-      const reducedMotion = reducedMotionQuery?.matches ?? false;
       const propTick = roomProps.update(delta, elapsed, {
         deskLampLight,
         diagActive,
@@ -2875,10 +3068,13 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       container.removeEventListener('lostpointercapture', handlePointerEnd);
       container.removeEventListener('pointermove', handlePointerDrag);
       container.removeEventListener('wheel', handleWheel);
+      document.removeEventListener('pointerlockchange', handlePointerLockChange);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleWindowBlur);
       document.removeEventListener('visibilitychange', handleWindowBlur);
+      releasePointerLock();
+      setIsPointerLocked(false);
 
       for (const glowMesh of diagnosticGlowMeshesRef.current) {
         glowMesh.geometry.dispose();
@@ -2907,6 +3103,8 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         geometry.dispose();
         material.dispose();
       }
+      technicianRig.dispose();
+      camera.removeFromParent();
       roomProps.dispose();
       setHoveredProp(null);
       setActivePropModal(null);
@@ -2920,7 +3118,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       renderer.dispose();
       renderer.forceContextLoss();
     };
-  }, [active, sim, scenarioId, primaryWorkstationId, hasSecondWorkstation, onUnavailable]);
+  }, [active, sim, scenarioId, primaryWorkstationId, hasSecondWorkstation, onUnavailable, releasePointerLock]);
 
   const handlePortClick = (marker: PortMarker) => {
     sounds.playKeyClick();
@@ -3033,11 +3231,16 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       <div ref={mountRef} className="room-canvas w-full h-full" />
       {cameraStyle !== 'orbit' && (
         <>
-          <div className="pointer-events-none absolute left-1/2 top-1/2 z-[9] h-4 w-4 -translate-x-1/2 -translate-y-1/2" aria-hidden="true">
-            <span className="absolute left-1/2 top-0 h-1.5 w-px -translate-x-1/2 bg-cyan-200/80" />
-            <span className="absolute bottom-0 left-1/2 h-1.5 w-px -translate-x-1/2 bg-cyan-200/80" />
-            <span className="absolute left-0 top-1/2 h-px w-1.5 -translate-y-1/2 bg-cyan-200/80" />
-            <span className="absolute right-0 top-1/2 h-px w-1.5 -translate-y-1/2 bg-cyan-200/80" />
+          <div
+            className={`pointer-events-none absolute left-1/2 top-1/2 z-[9] -translate-x-1/2 -translate-y-1/2 transition-transform duration-100 ${
+              isPointerLocked || hoveredPort || hoveredDevice || hoveredProp ? 'h-3.5 w-3.5' : 'h-4 w-4 opacity-75'
+            }`}
+            aria-hidden="true"
+          >
+            <span className="absolute left-1/2 top-0 h-1.5 w-px -translate-x-1/2 bg-cyan-200/90" />
+            <span className="absolute bottom-0 left-1/2 h-1.5 w-px -translate-x-1/2 bg-cyan-200/90" />
+            <span className="absolute left-0 top-1/2 h-px w-1.5 -translate-y-1/2 bg-cyan-200/90" />
+            <span className="absolute right-0 top-1/2 h-px w-1.5 -translate-y-1/2 bg-cyan-200/90" />
           </div>
           <div className="room-dpad" role="group" aria-label="Touch movement">
             {([
@@ -3074,7 +3277,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
               data-equipment-leader
               className="absolute left-0 top-1/2 h-px origin-left bg-cyan-300 shadow-[0_0_5px_rgba(103,232,249,0.95)] after:absolute after:-right-0.5 after:-top-[3px] after:h-2 after:w-2 after:rotate-45 after:border-r after:border-t after:border-cyan-200"
             />
-            <span className="relative z-10 flex h-[30px] items-center gap-1.5 rounded-md border border-cyan-300/70 bg-slate-950/95 px-2 text-[10px] font-semibold text-cyan-50 shadow-[0_4px_16px_rgba(0,0,0,0.5)] backdrop-blur-sm">
+            <span className="relative z-10 flex h-[30px] items-center gap-1.5 rounded-md border border-cyan-300/70 bg-slate-950/95 px-2 text-[10px] font-semibold text-cyan-50 shadow-[0_4px_16px_rgba(0,0,0,0.5)]">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-300 shadow-[0_0_6px_rgba(103,232,249,0.9)]" />
               <span className="font-mono text-cyan-300">{label.id}</span>
               <span className="truncate text-slate-300">{label.name}</span>
@@ -3089,11 +3292,13 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
           <label className="room-camera-select">
             <Camera aria-hidden="true" />
             <span className="sr-only">Room camera</span>
-            <select value={cameraPreset === 'desk_2' && !hasSecondWorkstation ? 'overview' : cameraPreset} onChange={(event) => {
+            <select value={cameraPreset === 'desk_2' && !hasSecondWorkstation ? 'firstPerson' : cameraPreset} onChange={(event) => {
               const view = event.currentTarget.value;
               if (view === 'firstPerson' || view === 'thirdPerson') setViewingStyle(view);
-              else setCameraPreset(view as Parameters<typeof setCameraPreset>[0]);
+              else setCameraPreset(view as LabStationPreset);
             }}>
+              <option value="firstPerson">First person</option>
+              <option value="thirdPerson">Third person</option>
               <option value="overview">Room overview</option>
               <option value="rack_a">Rack A</option>
               <option value="rack_b">Rack B</option>
@@ -3102,10 +3307,20 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
               <option value="desk_1">{primaryWorkstationId} · Desk 1</option>
               {hasSecondWorkstation && <option value="desk_2">PC-B · Desk 2</option>}
               <option value="soc">Wall monitor</option>
-              <option value="firstPerson">First person</option>
-              <option value="thirdPerson">Third person</option>
             </select>
           </label>
+          {cameraStyle !== 'orbit' && (
+            <button
+              type="button"
+              className="ops-button ops-icon"
+              onClick={togglePointerLock}
+              aria-pressed={isPointerLocked}
+              aria-label="Free-look mouse lock"
+              title={isPointerLocked ? 'Unlock free-look mouse (Esc)' : 'Lock mouse for free-look'}
+            >
+              <Crosshair aria-hidden="true" />
+            </button>
+          )}
           {focusedWorkstationId && (
             <button
               type="button"
@@ -3347,8 +3562,8 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
 
               <div className="text-[11px] text-slate-500 font-mono hidden md:block">
                 {cameraStyle === 'orbit'
-                  ? 'Click objects to interact • Drag to orbit • Scroll to zoom'
-                  : 'WASD / Arrows to move • Drag to look • Shift to move faster'}
+                  ? 'Click objects to interact · Drag to orbit · Scroll to zoom'
+                  : 'WASD move · Drag/Lock look · Q/E sway · Alt head twist · F reach'}
               </div>
             </div>
 
@@ -3982,16 +4197,16 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Viewing style">
                     {([
-                      ['orbit', 'Orbit / Studio'],
                       ['firstPerson', 'First Person'],
                       ['thirdPerson', 'Third Person'],
+                      ['orbit', 'Orbit / Studio'],
                     ] as const).map(([style, label]) => (
                       <button
                         key={style}
                         type="button"
                         onClick={() => setViewingStyle(style)}
                         aria-pressed={cameraStyle === style}
-                        className={`min-h-9 rounded-lg border px-3 py-1.5 font-semibold transition ${
+                        className={`min-h-9 whitespace-nowrap rounded-lg border px-3 py-1.5 font-semibold transition ${
                           cameraStyle === style
                             ? 'border-cyan-400/70 bg-cyan-500/20 text-cyan-200'
                             : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-slate-500 hover:text-white'
@@ -4005,13 +4220,13 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
 
                 {cameraStyle !== 'orbit' && (
                   <div className="rounded-lg border border-cyan-900/70 bg-cyan-950/30 px-3 py-2 font-mono text-[11px] text-cyan-200">
-                    WASD / Arrow keys: move • Drag: look • Shift: move faster
-                    {cameraStyle === 'thirdPerson' ? ' • Scroll: camera distance' : ''}
+                    WASD / Arrows: walk · Drag or Crosshair Lock: look · Q / E: side-to-side sway · Alt: head-only twist · F: outstretch arms · Shift: brisk walk
+                    {cameraStyle === 'thirdPerson' ? ' · Scroll: camera distance' : ''}
                   </div>
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-400">Orbit camera positions:</span>
+                  <span className="font-semibold text-slate-400">Snap into station view:</span>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       onClick={() => setCameraPreset('overview')}
@@ -4071,9 +4286,15 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         )}
       </div>
 
-      {/* Floating Instructions Pill */}
-      <div className="absolute bottom-4 left-4 z-10 hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800 text-[11px] text-slate-400">
-        <span>{cameraStyle === 'orbit' ? 'Drag to orbit · Scroll to zoom' : 'WASD or arrows to move · Drag to look'}</span>
+      {/* Subtle Controls Legend */}
+      <div className="pointer-events-none absolute bottom-4 left-4 z-10 hidden md:flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-300">
+        <span>
+          {cameraStyle === 'orbit'
+            ? 'Drag to orbit · Scroll to zoom'
+            : isPointerLocked
+              ? 'WASD move · Mouse look · Click interact · Q/E sway · Alt head twist · F reach · Esc unlock'
+              : 'WASD move · Drag or lock to look · Q/E sway · Alt head twist · F reach'}
+        </span>
       </div>
 
       {/* Interactive Toast Notifications */}
