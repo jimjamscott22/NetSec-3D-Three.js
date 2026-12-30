@@ -60,4 +60,123 @@ describe('server room props layout', () => {
 
     props.dispose();
   });
+
+  it('registers interactive props and excludes desk 2 props when second workstation is absent', () => {
+    const withSecond = createRoomProps({ hasSecondWorkstation: true });
+    const idsWithSecond = withSecond.interactives.map((item) => item.id);
+    expect(idsWithSecond).toEqual(
+      expect.arrayContaining([
+        'whiteboard',
+        'pinboard',
+        'desk_lamp',
+        'coffee_maker',
+        'chair_1',
+        'chair_2',
+        'crash_laptop',
+        'cable_tester_cart',
+        'cable_tester_desk2',
+      ]),
+    );
+    for (const item of withSecond.interactives) {
+      expect(item.hitMesh.visible).toBe(true);
+      expect(item.hitMesh.userData.roomPropId).toBe(item.id);
+    }
+    withSecond.dispose();
+
+    const withoutSecond = createRoomProps({ hasSecondWorkstation: false });
+    const idsWithoutSecond = withoutSecond.interactives.map((item) => item.id);
+    expect(idsWithoutSecond).toContain('chair_1');
+    expect(idsWithoutSecond).toContain('cable_tester_cart');
+    expect(idsWithoutSecond).not.toContain('chair_2');
+    expect(idsWithoutSecond).not.toContain('cable_tester_desk2');
+    withoutSecond.dispose();
+  });
+
+  it('toggles desk lamp state and damps the desk point light intensity', () => {
+    const props = createRoomProps({ hasSecondWorkstation: true });
+    const lampLight = new THREE.PointLight(0xffd29d, 1.9, 4.5);
+
+    expect(props.getState().lampOn).toBe(true);
+    const offResult = props.trigger('desk_lamp');
+    expect(offResult.action).toBe('tactile');
+    expect(props.getState().lampOn).toBe(false);
+
+    for (let i = 0; i < 40; i++) {
+      props.update(0.05, i * 0.05, { deskLampLight: lampLight, diagActive: false });
+    }
+    expect(lampLight.intensity).toBeLessThan(0.05);
+
+    props.trigger('desk_lamp');
+    expect(props.getState().lampOn).toBe(true);
+    props.update(0.05, 2.5, { deskLampLight: lampLight, diagActive: false, reducedMotion: true });
+    expect(lampLight.intensity).toBeCloseTo(1.9, 3);
+
+    props.dispose();
+  });
+
+  it('spins ergonomic chairs around their seat pivot and damps velocity cleanly', () => {
+    const props = createRoomProps({ hasSecondWorkstation: true });
+    const chair = props.group.getObjectByName('Workstation 1 ergonomic chair');
+    const seatPivot = chair?.getObjectByName('Workstation 1 ergonomic chair seat pivot');
+    expect(chair).toBeTruthy();
+    expect(seatPivot).toBeTruthy();
+
+    const initialBaseRot = chair!.rotation.y;
+    const initialSeatRot = seatPivot!.rotation.y;
+
+    props.trigger('chair_1');
+    expect(Math.abs(props.getState().chairSpins.chair_1)).toBeGreaterThan(5);
+
+    let elapsed = 0;
+    for (let i = 0; i < 80; i++) {
+      elapsed += 0.05;
+      props.update(0.05, elapsed);
+    }
+
+    expect(chair!.rotation.y).toBe(initialBaseRot);
+    expect(seatPivot!.rotation.y).not.toBeCloseTo(initialSeatRot, 2);
+    expect(Math.abs(props.getState().chairSpins.chair_1)).toBeLessThan(0.05);
+
+    props.dispose();
+  });
+
+  it('runs a 5-second coffee brew cycle and signals completion once', () => {
+    const props = createRoomProps({ hasSecondWorkstation: true });
+    const startResult = props.trigger('coffee_maker');
+    expect(startResult.action).toBe('tactile');
+    expect(props.getState().isBrewing).toBe(true);
+
+    let finishedCount = 0;
+    let elapsed = 0;
+    for (let i = 0; i < 120; i++) {
+      elapsed += 0.05;
+      const tick = props.update(0.05, elapsed);
+      if (tick.brewJustFinished) finishedCount += 1;
+    }
+
+    expect(finishedCount).toBe(1);
+    expect(props.getState().isBrewing).toBe(false);
+    expect(props.getState().brewCount).toBe(1);
+    expect(props.getState().coffeeLevel).toBeGreaterThan(0.9);
+
+    // Reduced-motion brew completes immediately without staying in brewing state
+    props.trigger('coffee_maker', { reducedMotion: true });
+    expect(props.getState().isBrewing).toBe(false);
+    expect(props.getState().brewCount).toBe(2);
+
+    props.dispose();
+  });
+
+  it('returns inspection modal and console actions for whiteboard, pinboard, cable tester, and crash laptop', () => {
+    const props = createRoomProps({ hasSecondWorkstation: true });
+
+    expect(props.trigger('whiteboard')).toEqual({ action: 'inspect', modal: 'whiteboard' });
+    expect(props.trigger('pinboard')).toEqual({ action: 'inspect', modal: 'pinboard' });
+    expect(props.trigger('cable_tester_cart')).toEqual({ action: 'inspect', modal: 'cable_tester' });
+    expect(props.trigger('cable_tester_desk2')).toEqual({ action: 'inspect', modal: 'cable_tester' });
+    expect(props.trigger('crash_laptop')).toEqual({ action: 'console' });
+
+    props.dispose();
+  });
 });
+

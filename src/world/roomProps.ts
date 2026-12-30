@@ -3,10 +3,54 @@ import { createRackPlate } from './rackPresentation';
 
 type Vec3 = [number, number, number];
 
+export type RoomPropId =
+  | 'whiteboard'
+  | 'pinboard'
+  | 'desk_lamp'
+  | 'coffee_maker'
+  | 'chair_1'
+  | 'chair_2'
+  | 'crash_laptop'
+  | 'cable_tester_cart'
+  | 'cable_tester_desk2';
+
+export type RoomPropModalKind = 'whiteboard' | 'pinboard' | 'cable_tester';
+
+export interface RoomPropsState {
+  lampOn: boolean;
+  isBrewing: boolean;
+  brewProgress: number;
+  coffeeLevel: number;
+  brewCount: number;
+  chairSpins: Record<'chair_1' | 'chair_2', number>;
+}
+
+export interface RoomPropInteractive {
+  id: RoomPropId;
+  kind: 'inspect' | 'tactile' | 'tool';
+  label: string;
+  getHint: (state: RoomPropsState) => string;
+  hitMesh: THREE.Mesh;
+}
+
+export interface RoomPropTriggerResult {
+  action: 'tactile' | 'inspect' | 'console';
+  message?: string;
+  modal?: RoomPropModalKind;
+}
+
+export interface RoomPropsUpdateOptions {
+  deskLampLight?: THREE.PointLight | null;
+  diagActive?: boolean;
+  reducedMotion?: boolean;
+}
+
 export interface RoomPropsOptions {
   hasSecondWorkstation?: boolean;
   maxAnisotropy?: number;
 }
+
+const BREW_DURATION_SEC = 5.0;
 
 export function createRoomProps(options: RoomPropsOptions = {}) {
   const { hasSecondWorkstation = true, maxAnisotropy = 4 } = options;
@@ -27,6 +71,14 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     coneGeometry,
     shoulderGeometry,
   ];
+
+  // Shared invisible hit-proxy material (visible stays true so Raycaster picks it up)
+  const hitProxyMaterial = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    colorWrite: false,
+  });
 
   // Shared PBR material palette with varied roughness & metalness
   const steel = new THREE.MeshStandardMaterial({ color: 0x576477, metalness: 0.48, roughness: 0.55 });
@@ -74,10 +126,11 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   const corkMat = new THREE.MeshStandardMaterial({ color: 0xa67c52, roughness: 0.92, metalness: 0.0 });
   const lampShade = new THREE.MeshStandardMaterial({ color: 0x1b2432, metalness: 0.55, roughness: 0.36 });
   const lampGlow = new THREE.MeshBasicMaterial({ color: 0xffe2a8, toneMapped: false });
+  const coffeeLedMat = new THREE.MeshBasicMaterial({ color: 0xf87171, toneMapped: false });
   const green = new THREE.MeshBasicMaterial({ color: 0x7ce2aa });
-  const redLed = new THREE.MeshBasicMaterial({ color: 0xf87171, toneMapped: false });
   const cyanLed = new THREE.MeshBasicMaterial({ color: 0x38bdf8, toneMapped: false });
   const display = new THREE.MeshBasicMaterial({ color: 0x183f3b });
+  const testerDisplayMat = new THREE.MeshBasicMaterial({ color: 0x1f5c52, toneMapped: false });
   const stickyYellow = new THREE.MeshStandardMaterial({ color: 0xfde047, roughness: 0.84, metalness: 0.0 });
   const stickyCoral = new THREE.MeshStandardMaterial({ color: 0xfda4af, roughness: 0.84, metalness: 0.0 });
   const stickyMint = new THREE.MeshStandardMaterial({ color: 0x86efac, roughness: 0.84, metalness: 0.0 });
@@ -92,6 +145,7 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   ];
 
   const materials: THREE.Material[] = [
+    hitProxyMaterial,
     steel,
     brushedAluminum,
     chrome,
@@ -126,10 +180,11 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     corkMat,
     lampShade,
     lampGlow,
+    coffeeLedMat,
     green,
-    redLed,
     cyanLed,
     display,
+    testerDisplayMat,
     stickyYellow,
     stickyCoral,
     stickyMint,
@@ -138,6 +193,23 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   const textures: THREE.Texture[] = [];
   const plates: NonNullable<ReturnType<typeof createRackPlate>>[] = [];
   const batches: THREE.InstancedMesh[] = [];
+  const interactives: RoomPropInteractive[] = [];
+
+  // Interactive runtime state
+  const state: RoomPropsState = {
+    lampOn: true,
+    isBrewing: false,
+    brewProgress: 0,
+    coffeeLevel: 0.48,
+    brewCount: 0,
+    chairSpins: { chair_1: 0, chair_2: 0 },
+  };
+  const chairSpinDir: Record<'chair_1' | 'chair_2', number> = { chair_1: 1, chair_2: -1 };
+  const chairPivots = new Map<'chair_1' | 'chair_2', THREE.Group>();
+  let brewElapsed = 0;
+  let warmSteamResidual = 0;
+  let laptopWakeTimer = 0;
+  let testerFlashTimer = 0;
 
   const trackGeometry = <T extends THREE.BufferGeometry>(geo: T): T => {
     customGeometries.push(geo);
@@ -149,13 +221,32 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     return mat;
   };
 
+  const registerInteractive = (
+    parent: THREE.Group,
+    id: RoomPropId,
+    kind: RoomPropInteractive['kind'],
+    label: string,
+    getHint: RoomPropInteractive['getHint'],
+    position: Vec3,
+    size: Vec3,
+  ) => {
+    const hitMesh = new THREE.Mesh(boxGeometry, hitProxyMaterial);
+    hitMesh.name = `Interactive hitbox: ${id}`;
+    hitMesh.position.set(...position);
+    hitMesh.scale.set(...size);
+    hitMesh.userData.roomPropId = id;
+    parent.add(hitMesh);
+    interactives.push({ id, kind, label, getHint, hitMesh });
+    return hitMesh;
+  };
+
   const createCanvasPanel = (
     widthPx: number,
     heightPx: number,
     widthM: number,
     heightM: number,
     draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
-    options?: { emissive?: boolean; roughness?: number; metalness?: number },
+    panelOptions?: { emissive?: boolean; roughness?: number; metalness?: number },
   ) => {
     const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
     if (!canvas) return null;
@@ -170,13 +261,13 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     texture.anisotropy = maxAnisotropy;
     textures.push(texture);
 
-    const material = options?.emissive
+    const material = panelOptions?.emissive
       ? trackMaterial(new THREE.MeshBasicMaterial({ map: texture, toneMapped: false }))
       : trackMaterial(
           new THREE.MeshStandardMaterial({
             map: texture,
-            roughness: options?.roughness ?? 0.65,
-            metalness: options?.metalness ?? 0.04,
+            roughness: panelOptions?.roughness ?? 0.65,
+            metalness: panelOptions?.metalness ?? 0.04,
           }),
         );
     const geometry = trackGeometry(new THREE.PlaneGeometry(widthM, heightM));
@@ -341,12 +432,19 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   }
 
   // =========================================================================
-  // 2. ERGONOMIC TASK CHAIRS & HUMAN WORKSTATION CLUTTER
+  // 2. ERGONOMIC TASK CHAIRS (SPLIT BASE + SPINNING SEAT PIVOT) & DESK CLUTTER
   // =========================================================================
 
-  const buildTaskChair = (name: string, position: Vec3, rotationY: number) => {
-    const chair = fixture(name, position, rotationY);
-    // 5-spoke rolling star base with casters grounded at y = 0
+  const buildTaskChair = (
+    name: string,
+    id: 'chair_1' | 'chair_2',
+    chairLabel: string,
+    position: Vec3,
+    rotationY: number,
+  ) => {
+    const chair = fixture(name, position, 0);
+
+    // Stationary 5-spoke rolling star base grounded at y = 0
     for (let i = 0; i < 5; i++) {
       const angle = (i * Math.PI * 2) / 5;
       const dx = Math.sin(angle);
@@ -358,24 +456,43 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     // Pneumatic gas lift cylinder & base hub
     part(chair, chrome, [0, 0.26, 0], [0.052, 0.36, 0.052], cylinderGeometry);
     part(chair, trim, [0, 0.14, 0], [0.072, 0.16, 0.072], cylinderGeometry);
+
+    // Upper rotating seat/backrest/armrest assembly
+    const seatPivot = new THREE.Group();
+    seatPivot.name = `${name} seat pivot`;
+    seatPivot.rotation.y = rotationY;
+    chair.add(seatPivot);
+    chairPivots.set(id, seatPivot);
+
     // Under-seat mechanism & adjustment lever
-    part(chair, trim, [0, 0.44, 0.01], [0.22, 0.05, 0.24]);
-    part(chair, chrome, [0.16, 0.43, 0.02], [0.12, 0.012, 0.012], boxGeometry, [0, 0, -0.15]);
-    part(chair, rubber, [0.22, 0.42, 0.02], [0.05, 0.018, 0.028]);
+    part(seatPivot, trim, [0, 0.44, 0.01], [0.22, 0.05, 0.24]);
+    part(seatPivot, chrome, [0.16, 0.43, 0.02], [0.12, 0.012, 0.012], boxGeometry, [0, 0, -0.15]);
+    part(seatPivot, rubber, [0.22, 0.42, 0.02], [0.05, 0.018, 0.028]);
     // Contoured seat pan & fabric cushion
-    part(chair, trim, [0, 0.47, 0], [0.48, 0.032, 0.46]);
-    part(chair, fabricDark, [0, 0.505, 0.005], [0.47, 0.055, 0.45]);
-    // Backrest spine + curved lumbar mesh back (facing -Z toward the desk)
-    part(chair, trim, [0, 0.54, 0.22], [0.07, 0.18, 0.05], boxGeometry, [-0.24, 0, 0]);
-    part(chair, trim, [0, 0.78, 0.25], [0.44, 0.46, 0.038], boxGeometry, [-0.1, 0, 0]);
-    part(chair, meshBack, [0, 0.78, 0.238], [0.38, 0.39, 0.026], boxGeometry, [-0.1, 0, 0]);
+    part(seatPivot, trim, [0, 0.47, 0], [0.48, 0.032, 0.46]);
+    part(seatPivot, fabricDark, [0, 0.505, 0.005], [0.47, 0.055, 0.45]);
+    // Backrest spine + curved lumbar mesh back
+    part(seatPivot, trim, [0, 0.54, 0.22], [0.07, 0.18, 0.05], boxGeometry, [-0.24, 0, 0]);
+    part(seatPivot, trim, [0, 0.78, 0.25], [0.44, 0.46, 0.038], boxGeometry, [-0.1, 0, 0]);
+    part(seatPivot, meshBack, [0, 0.78, 0.238], [0.38, 0.39, 0.026], boxGeometry, [-0.1, 0, 0]);
     // Lumbar support band
-    part(chair, steel, [0, 0.67, 0.258], [0.4, 0.05, 0.024], boxGeometry, [-0.1, 0, 0]);
+    part(seatPivot, steel, [0, 0.67, 0.258], [0.4, 0.05, 0.024], boxGeometry, [-0.1, 0, 0]);
     // T-shaped armrests
     for (const side of [-1, 1]) {
-      part(chair, chrome, [side * 0.245, 0.57, 0.02], [0.028, 0.2, 0.034]);
-      part(chair, rubber, [side * 0.255, 0.675, 0.0], [0.068, 0.026, 0.25]);
+      part(seatPivot, chrome, [side * 0.245, 0.57, 0.02], [0.028, 0.2, 0.034]);
+      part(seatPivot, rubber, [side * 0.255, 0.675, 0.0], [0.068, 0.026, 0.25]);
     }
+
+    registerInteractive(
+      chair,
+      id,
+      'tactile',
+      chairLabel,
+      (s) => (Math.abs(s.chairSpins[id]) > 0.6 ? 'Click to spin faster' : 'Click to spin chair'),
+      [0, 0.62, 0.04],
+      [0.6, 0.88, 0.58],
+    );
+
     return chair;
   };
 
@@ -388,9 +505,7 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     mug.position.set(...pos);
     mug.rotation.y = rotY;
     group.add(mug);
-    // Cork coaster
     part(mug, corkMat, [0, 0.004, 0], [0.105, 0.008, 0.105], cylinderGeometry);
-    // Ceramic mug body + dark coffee inside
     part(mug, bodyMat, [0, 0.058, 0], [0.078, 0.1, 0.078], cylinderGeometry);
     part(mug, coffeeLiquid, [0, 0.102, 0], [0.066, 0.014, 0.066], cylinderGeometry);
     const handle = new THREE.Mesh(mugHandleGeo, bodyMat);
@@ -410,13 +525,12 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     rim.position.set(0, 0.31, 0);
     rim.rotation.x = Math.PI / 2;
     bin.add(rim);
-    // Crumpled paper balls peeking out inside
     part(bin, paperWhite, [-0.035, 0.26, 0.02], [0.065, 0.055, 0.06], sphereGeometry);
     part(bin, paperWhite, [0.042, 0.24, -0.025], [0.058, 0.052, 0.062], sphereGeometry);
   };
 
   // Desk 1 Chair & Under-Desk Fixtures
-  buildTaskChair('Workstation 1 ergonomic chair', [0.62, 0, 1.48], -0.34);
+  buildTaskChair('Workstation 1 ergonomic chair', 'chair_1', 'Desk 1 ergonomic chair', [0.62, 0, 1.48], -0.34);
   addTrashBin('Desk 1 waste bin', [0.96, 0, 0.62]);
 
   // Anti-fatigue rubber workstation mat under Desk 1 chair
@@ -426,13 +540,12 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
 
   // Desk 1 Tabletop Clutter (surface y = 0.83, Desk 1 centered at [0.5, 0, 0.65])
   const desk1Clutter = fixture('Desk 1 personal workspace props', [0.5, 0, 0.65]);
-  // Oversized desk pad + sculpted mouse
   part(desk1Clutter, fabricDark, [0.05, 0.832, 0.14], [0.76, 0.004, 0.34]);
   part(desk1Clutter, trim, [0.29, 0.844, 0.155], [0.062, 0.026, 0.106]);
   part(desk1Clutter, brushedAluminum, [0.29, 0.858, 0.122], [0.012, 0.012, 0.022]);
   part(desk1Clutter, cyanLed, [0.29, 0.848, 0.205], [0.036, 0.005, 0.005]);
 
-  // Articulated Warm Desk Lamp (back-left corner)
+  // Articulated Warm Desk Lamp (back-left corner — interactive toggle!)
   const lamp = new THREE.Group();
   lamp.position.set(-0.54, 0.83, -0.27);
   lamp.rotation.y = 0.62;
@@ -443,6 +556,15 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   part(lamp, brushedAluminum, [0, 0.36, 0.045], [0.016, 0.24, 0.016], cylinderGeometry, [0.75, 0, 0]);
   part(lamp, lampShade, [0, 0.41, 0.145], [0.14, 0.11, 0.14], coneGeometry, [0.42, 0, 0]);
   part(lamp, lampGlow, [0, 0.365, 0.162], [0.105, 0.018, 0.105], cylinderGeometry, [0.42, 0, 0]);
+  registerInteractive(
+    lamp,
+    'desk_lamp',
+    'tactile',
+    'Articulated desk lamp',
+    (s) => (s.lampOn ? 'Click to switch lamp off' : 'Click to switch lamp on'),
+    [0, 0.24, 0.05],
+    [0.26, 0.48, 0.32],
+  );
 
   // Ceramic Coffee Mug on coaster
   addMug(desk1Clutter, [0.48, 0.83, 0.09], ceramicTeal, -0.5);
@@ -504,7 +626,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     notebookPage.position.set(0, 0.0175, 0);
     notebook.add(notebookPage);
   }
-  // Metallic pen resting diagonally across notebook
   part(notebook, binBlue, [0.02, 0.023, 0.01], [0.011, 0.145, 0.011], cylinderGeometry, [0, 0.35, Math.PI / 2]);
   part(notebook, chrome, [0.09, 0.023, -0.015], [0.009, 0.022, 0.009], coneGeometry, [0, 0.35, -Math.PI / 2]);
 
@@ -558,32 +679,38 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
 
   // Desk 2 Chair & Distinct Clutter (only when Desk 2 / PC-B exists in the scenario)
   if (hasSecondWorkstation) {
-    buildTaskChair('Workstation 2 ergonomic chair', [2.04, 0, -0.02], 0.28);
+    buildTaskChair('Workstation 2 ergonomic chair', 'chair_2', 'Desk 2 ergonomic chair', [2.04, 0, -0.02], 0.28);
     addTrashBin('Desk 2 waste bin', [1.66, 0, -0.85]);
 
     const desk2Clutter = fixture('Desk 2 personal workspace props', [2.16, 0, -0.82]);
-    // Desk mat & mouse
     part(desk2Clutter, fabricDark, [0.04, 0.832, 0.14], [0.74, 0.004, 0.34]);
     part(desk2Clutter, trim, [0.29, 0.844, 0.15], [0.062, 0.026, 0.104]);
-    // Insulated stainless water bottle
     part(desk2Clutter, brushedAluminum, [-0.52, 0.935, 0.08], [0.074, 0.21, 0.074], cylinderGeometry);
     part(desk2Clutter, trim, [-0.52, 1.05, 0.08], [0.064, 0.036, 0.064], cylinderGeometry);
-    // Ceramic mug (warm off-white)
     addMug(desk2Clutter, [-0.41, 0.83, 0.25], ceramicWhite, 0.9);
-    // Stacked technical manuals on right rear
     part(desk2Clutter, binderRed, [0.46, 0.852, -0.18], [0.26, 0.042, 0.2], boxGeometry, [0, -0.16, 0]);
     part(desk2Clutter, binderNavy, [0.45, 0.892, -0.17], [0.24, 0.036, 0.19], boxGeometry, [0, 0.08, 0]);
     part(desk2Clutter, stickyYellow, [0.46, 0.916, -0.17], [0.075, 0.012, 0.075], boxGeometry, [0, 0.24, 0]);
-    // Handheld yellow cable tester on right front
+
+    // Handheld yellow cable tester on Desk 2 (interactive!)
     const tester = new THREE.Group();
     tester.position.set(0.49, 0.83, 0.21);
     tester.rotation.y = -0.42;
     desk2Clutter.add(tester);
     part(tester, safetyYellow, [0, 0.018, 0], [0.09, 0.036, 0.165]);
     part(tester, rubber, [0, 0.018, 0], [0.098, 0.028, 0.172]);
-    part(tester, display, [0, 0.038, -0.032], [0.064, 0.006, 0.056]);
+    part(tester, testerDisplayMat, [0, 0.038, -0.032], [0.064, 0.006, 0.056]);
     part(tester, trim, [0, 0.038, 0.038], [0.064, 0.008, 0.048]);
-    // Monitor sticky notes
+    registerInteractive(
+      tester,
+      'cable_tester_desk2',
+      'tool',
+      'Handheld cable tester',
+      () => 'Click to run live cable continuity test',
+      [0, 0.04, 0],
+      [0.18, 0.1, 0.24],
+    );
+
     part(desk2Clutter, stickyYellow, [-0.335, 1.22, -0.118], [0.064, 0.064, 0.003], boxGeometry, [0, 0, -0.08]);
     part(desk2Clutter, stickyMint, [0.335, 1.03, -0.118], [0.06, 0.06, 0.003], boxGeometry, [0, 0, 0.06]);
   }
@@ -614,15 +741,12 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     1.82,
     1.04,
     (ctx, w, h) => {
-      // Off-white slightly used dry-erase board
       ctx.fillStyle = '#eceff3';
       ctx.fillRect(0, 0, w, h);
-      // Subtle faint erased ghost smudges
       ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
       ctx.fillRect(140, 120, 260, 140);
       ctx.fillRect(580, 280, 280, 150);
 
-      // Header bar
       ctx.fillStyle = '#0f172a';
       ctx.font = 'bold 34px monospace';
       ctx.fillText('CORE TOPOLOGY & SHIFT HANDOFF', 38, 56);
@@ -633,7 +757,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
       ctx.lineTo(w - 36, 72);
       ctx.stroke();
 
-      // Drawn Topology Diagram (Left half)
       const drawNode = (x: number, y: number, bw: number, bh: number, title: string, sub: string, color: string) => {
         ctx.strokeStyle = color;
         ctx.lineWidth = 5;
@@ -651,7 +774,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
       drawNode(380, 124, 190, 82, 'WEB1', 'DMZ / Apache', '#1d4ed8');
       drawNode(380, 268, 190, 82, 'PC-A / PC-B', 'Fa0/1 · Fa0/2', '#b45309');
 
-      // Marker lines connecting nodes
       ctx.strokeStyle = '#0284c7';
       ctx.lineWidth = 4;
       ctx.beginPath();
@@ -667,7 +789,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
       ctx.font = 'bold 18px monospace';
       ctx.fillText('802.1Q TRUNK (Gi0/1)', 194, 240);
 
-      // Right-hand shift checklist
       ctx.fillStyle = '#b91c1c';
       ctx.font = 'bold 26px monospace';
       ctx.fillText('MAINTENANCE WINDOW 02:00 UTC', 610, 126);
@@ -689,7 +810,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
         ctx.fillText(line, 612, 196 + idx * 44);
       });
 
-      // Red circled reminder at bottom
       ctx.fillStyle = '#991b1b';
       ctx.font = 'bold 22px monospace';
       ctx.fillText('CALL NOC ON-CALL x4412 BEFORE REBOOTING R1!', 56, 476);
@@ -697,7 +817,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
       ctx.font = '18px monospace';
       ctx.fillText('Spare Cat6 on wall rack ->  |  Fluke tester on crash cart', 56, 524);
 
-      // Pinned sticky notes drawn on bottom-right corner
       ctx.fillStyle = '#fde047';
       ctx.fillRect(790, 444, 86, 86);
       ctx.fillStyle = '#1e293b';
@@ -718,15 +837,22 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     wbFace.position.set(0, 0, 0.026);
     whiteboard.add(wbFace);
   }
-  // Marker tray + 3 dry-erase markers + felt eraser
   part(whiteboard, brushedAluminum, [0, -0.57, 0.052], [1.4, 0.022, 0.076]);
   part(whiteboard, binBlue, [-0.36, -0.548, 0.054], [0.13, 0.018, 0.018], cylinderGeometry, [0, 0, Math.PI / 2]);
   part(whiteboard, red, [-0.18, -0.548, 0.054], [0.13, 0.018, 0.018], cylinderGeometry, [0, 0, Math.PI / 2]);
   part(whiteboard, rubber, [0.0, -0.548, 0.054], [0.13, 0.018, 0.018], cylinderGeometry, [0, 0, Math.PI / 2]);
   part(whiteboard, fabricDark, [0.34, -0.536, 0.052], [0.14, 0.044, 0.048]);
-  // Colorful magnets on the whiteboard corners
   part(whiteboard, red, [-0.84, 0.45, 0.032], [0.034, 0.034, 0.014], cylinderGeometry, [Math.PI / 2, 0, 0]);
   part(whiteboard, binBlue, [0.84, 0.45, 0.032], [0.034, 0.034, 0.014], cylinderGeometry, [Math.PI / 2, 0, 0]);
+  registerInteractive(
+    whiteboard,
+    'whiteboard',
+    'inspect',
+    'Network topology whiteboard',
+    () => 'Click for close-up topology and live mission board',
+    [0, -0.01, 0.05],
+    [1.92, 1.18, 0.14],
+  );
 
   // Cork Bulletin Board & Shift Roster
   const pinboard = fixture('Cork bulletin board and shift roster', [-4.88, 1.66, 1.38], Math.PI / 2);
@@ -737,7 +863,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     1.0,
     0.76,
     (ctx, w, h) => {
-      // Warm speckled cork background
       ctx.fillStyle = '#9c734b';
       ctx.fillRect(0, 0, w, h);
       for (let i = 0; i < 650; i++) {
@@ -746,7 +871,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
         ctx.fillStyle = i % 2 === 0 ? 'rgba(120, 82, 46, 0.45)' : 'rgba(186, 146, 102, 0.35)';
         ctx.fillRect(px, py, 4, 3);
       }
-      // Pinned paper sheets
       const drawSheet = (x: number, y: number, sw: number, sh: number, header: string, color: string, lines: string[]) => {
         ctx.fillStyle = '#f8f6f0';
         ctx.fillRect(x, y, sw, sh);
@@ -779,7 +903,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
         'RACK B: R2 / S2 / SAN1',
         '        IDS1 / APP2',
       ]);
-      // Yellow notice card
       ctx.fillStyle = '#fef08a';
       ctx.fillRect(290, 206, 180, 146);
       ctx.fillStyle = '#1e293b';
@@ -797,7 +920,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     corkFace.position.set(0, 0, 0.03);
     pinboard.add(corkFace);
   }
-  // Physical 3D pushpins
   for (const [px, py, mat] of [
     [-0.25, 0.31, red],
     [0.24, 0.32, binBlue],
@@ -806,13 +928,21 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   ] as [number, number, THREE.Material][]) {
     part(pinboard, mat, [px, py, 0.038], [0.02, 0.02, 0.02], sphereGeometry);
   }
+  registerInteractive(
+    pinboard,
+    'pinboard',
+    'inspect',
+    'Shift roster and rack pinboard',
+    () => 'Click to view rack directory and shift reference',
+    [0, 0, 0.045],
+    [1.12, 0.88, 0.12],
+  );
 
   // Wall-Mounted Spare Patch Cable Hanger (Comb Bracket with Hanging Loops)
   const cableRack = fixture('Wall-mounted spare patch cable organizer', [-4.88, 1.72, -2.02], Math.PI / 2);
   part(cableRack, trim, [0, 0, 0.022], [0.74, 0.08, 0.044]);
   part(cableRack, steel, [0, 0, 0.085], [0.72, 0.018, 0.14]);
   label(cableRack, 'SPARE PATCH', '#67e8f9', [0, 0.095, 0.016], 0.44, 0.075);
-  // Hanging cable loops draped down the wall
   const cableHangX = [-0.28, -0.17, -0.06, 0.06, 0.17, 0.28];
   cableHangX.forEach((hx, idx) => {
     const drop = 0.56 + (idx % 3) * 0.11;
@@ -828,11 +958,10 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   });
 
   // =========================================================================
-  // 5. ROLLING CRASH CART (FIELD LAPTOP, FLUKE TESTER, CABLE SPOOL)
+  // 5. ROLLING CRASH CART (INTERACTIVE FIELD LAPTOP + FLUKE CABLE TESTER)
   // =========================================================================
 
   const cart = fixture('Mobile technician crash cart', [-3.72, 0, -0.22], 0.26);
-  // 4 swivel casters grounded at y = 0
   for (const [cx, cz] of [
     [-0.31, -0.2],
     [0.31, -0.2],
@@ -841,10 +970,8 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   ]) {
     part(cart, rubber, [cx, 0.036, cz], [0.068, 0.068, 0.032], cylinderGeometry, [0, 0, Math.PI / 2]);
     part(cart, chrome, [cx, 0.076, cz], [0.036, 0.036, 0.036]);
-    // Vertical steel legs
     part(cart, brushedAluminum, [cx, 0.46, cz], [0.032, 0.78, 0.032], cylinderGeometry);
   }
-  // Bottom and top lipped steel shelves
   for (const sy of [0.22, 0.84]) {
     part(cart, cartBlue, [0, sy, 0], [0.72, 0.032, 0.48]);
     part(cart, cartBlue, [0, sy + 0.026, -0.232], [0.72, 0.032, 0.016]);
@@ -852,24 +979,22 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     part(cart, cartBlue, [-0.352, sy + 0.026, 0], [0.016, 0.032, 0.48]);
     part(cart, cartBlue, [0.352, sy + 0.026, 0], [0.016, 0.032, 0.48]);
   }
-  // Push handle bar on right end (+X)
   part(cart, chrome, [0.39, 0.91, -0.19], [0.022, 0.14, 0.022], cylinderGeometry, [0, 0, -0.35]);
   part(cart, chrome, [0.39, 0.91, 0.19], [0.022, 0.14, 0.022], cylinderGeometry, [0, 0, -0.35]);
   part(cart, rubber, [0.425, 0.965, 0], [0.028, 0.44, 0.028], cylinderGeometry, [Math.PI / 2, 0, 0]);
 
-  // Open Rugged Field Laptop on top shelf
+  // Open Rugged Field Laptop on top shelf (interactive console shortcut!)
   const laptop = new THREE.Group();
   laptop.position.set(-0.08, 0.858, -0.02);
   laptop.rotation.y = 0.14;
   cart.add(laptop);
   part(laptop, trim, [0, 0.012, 0], [0.34, 0.024, 0.24]);
   part(laptop, rubber, [0, 0.025, 0.01], [0.28, 0.004, 0.11]);
-  // Tilted lid + glowing diagnostic console screen
-  const lid = new THREE.Group();
-  lid.position.set(0, 0.022, -0.115);
-  lid.rotation.x = -0.32;
-  laptop.add(lid);
-  part(lid, trim, [0, 0.115, 0], [0.34, 0.23, 0.014]);
+  const laptopLid = new THREE.Group();
+  laptopLid.position.set(0, 0.022, -0.115);
+  laptopLid.rotation.x = -0.32;
+  laptop.add(laptopLid);
+  part(laptopLid, trim, [0, 0.115, 0], [0.34, 0.23, 0.014]);
   const laptopScreen = createCanvasPanel(
     320,
     210,
@@ -902,12 +1027,35 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   );
   if (laptopScreen) {
     laptopScreen.position.set(0, 0.115, 0.009);
-    lid.add(laptopScreen);
+    laptopLid.add(laptopScreen);
   }
+  registerInteractive(
+    laptop,
+    'crash_laptop',
+    'tool',
+    'Crash cart field laptop',
+    () => 'Click to open serial console for active network device',
+    [0, 0.12, -0.02],
+    [0.38, 0.26, 0.3],
+  );
 
-  // Yellow Fluke-style Cable Tester on top shelf
-  part(cart, safetyYellow, [0.22, 0.874, 0.04], [0.095, 0.036, 0.17], boxGeometry, [0, -0.25, 0]);
-  part(cart, display, [0.214, 0.895, 0.01], [0.068, 0.005, 0.056], boxGeometry, [0, -0.25, 0]);
+  // Yellow Fluke-style Cable Tester on top shelf (interactive!)
+  const cartTester = new THREE.Group();
+  cartTester.position.set(0.22, 0.858, 0.04);
+  cartTester.rotation.y = -0.25;
+  cart.add(cartTester);
+  part(cartTester, safetyYellow, [0, 0.016, 0], [0.095, 0.036, 0.17]);
+  part(cartTester, testerDisplayMat, [0, 0.037, -0.03], [0.068, 0.005, 0.056]);
+  part(cartTester, trim, [0, 0.037, 0.035], [0.066, 0.007, 0.046]);
+  registerInteractive(
+    cartTester,
+    'cable_tester_cart',
+    'tool',
+    'Fluke network cable tester',
+    () => 'Click to run live cable continuity test',
+    [0, 0.04, 0],
+    [0.18, 0.1, 0.24],
+  );
 
   // Clipboard on front-left of top shelf
   part(cart, warmWood, [-0.24, 0.864, 0.13], [0.16, 0.008, 0.21], boxGeometry, [0, 0.42, 0]);
@@ -923,7 +1071,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   part(spool, warmWood, [0, 0.215, 0], [0.28, 0.024, 0.28], cylinderGeometry);
   part(spool, rubber, [0, 0.229, 0], [0.07, 0.01, 0.07], cylinderGeometry);
 
-  // Parts organizer bin on right of bottom shelf
   part(cart, binSlate, [0.17, 0.315, 0.0], [0.28, 0.15, 0.34]);
   part(cart, trim, [0.17, 0.398, 0.0], [0.295, 0.022, 0.355]);
   part(cart, safetyYellow, [0.17, 0.382, 0.176], [0.07, 0.024, 0.012]);
@@ -933,17 +1080,13 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   // =========================================================================
 
   const stepStool = fixture('2-step rack access stool', [-3.12, 0, 1.52], 0.58);
-  // 4 tubular safety-yellow steel legs angled slightly inward
   for (const sx of [-0.2, 0.2]) {
     part(stepStool, safetyYellow, [sx, 0.25, 0.2], [0.026, 0.52, 0.026], cylinderGeometry, [-0.14, 0, 0]);
     part(stepStool, safetyYellow, [sx, 0.44, -0.18], [0.026, 0.9, 0.026], cylinderGeometry, [0.08, 0, 0]);
-    // Rubber non-slip feet grounded at y = 0
     part(stepStool, rubber, [sx, 0.016, 0.236], [0.04, 0.032, 0.04], cylinderGeometry);
     part(stepStool, rubber, [sx, 0.016, -0.215], [0.04, 0.032, 0.04], cylinderGeometry);
   }
-  // Top safety grab handle bar
   part(stepStool, rubber, [0, 0.89, -0.145], [0.43, 0.032, 0.032], cylinderGeometry, [0, 0, Math.PI / 2]);
-  // Two wide non-slip ribbed treads
   part(stepStool, steel, [0, 0.24, 0.12], [0.42, 0.028, 0.21]);
   part(stepStool, rubber, [0, 0.258, 0.12], [0.38, 0.008, 0.17]);
   part(stepStool, steel, [0, 0.48, -0.05], [0.42, 0.03, 0.26]);
@@ -954,7 +1097,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   // =========================================================================
 
   const deliveryStack = fixture('Server delivery boxes and ESD tote', [-3.68, 0, -2.42]);
-  // Bottom server shipping box
   const box1 = new THREE.Group();
   box1.position.set(0, 0.19, 0);
   box1.rotation.y = 0.09;
@@ -976,11 +1118,9 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
       ctx.font = '13px monospace';
       ctx.fillText('2U SAS CHASSIS + RAILS', 12, 52);
       ctx.fillText('WT: 24.6 KG · FRAGILE', 12, 72);
-      // Barcode stripes
       for (let x = 14; x < 165; x += 6) {
-        ctx.fillRect(x, 88, (x % 12 === 0 ? 4 : 2), 40);
+        ctx.fillRect(x, 88, x % 12 === 0 ? 4 : 2, 40);
       }
-      // Yellow ESD triangle
       ctx.fillStyle = '#eab308';
       ctx.beginPath();
       ctx.moveTo(212, 86);
@@ -999,7 +1139,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     box1.add(shipLabel);
   }
 
-  // Second smaller cardboard box stacked slightly askew on top
   const box2 = new THREE.Group();
   box2.position.set(-0.04, 0.51, -0.02);
   box2.rotation.y = -0.16;
@@ -1008,7 +1147,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   part(box2, packingTape, [0, 0.132, 0], [0.524, 0.005, 0.056]);
   part(box2, safetyYellow, [0.14, 0.02, 0.203], [0.09, 0.075, 0.004]);
 
-  // Blue lidded plastic ESD parts tote beside the boxes
   const tote = new THREE.Group();
   tote.position.set(0.68, 0, 0.08);
   tote.rotation.y = -0.12;
@@ -1021,7 +1159,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   // 8. BACK WALL OPERATIONS DETAILS (UTC CLOCK, KEY BOX, PPE & SIGN)
   // =========================================================================
 
-  // Digital UTC NOC Clock & Environment Readout
   const nocClock = fixture('Digital UTC wall clock', [-2.54, 2.58, -3.08]);
   part(nocClock, trim, [0, 0, 0.028], [0.68, 0.3, 0.056]);
   const clockFace = createCanvasPanel(
@@ -1049,12 +1186,10 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     nocClock.add(clockFace);
   }
 
-  // Wall Key Lockbox & ESD Grounding Station below clock
   const keyBox = fixture('Rack key cabinet and ESD ground point', [-2.54, 1.48, -3.08]);
   part(keyBox, sheet, [0, 0.05, 0.045], [0.3, 0.36, 0.09]);
   part(keyBox, brushedAluminum, [0.1, 0.05, 0.094], [0.026, 0.026, 0.016], cylinderGeometry, [Math.PI / 2, 0, 0]);
   label(keyBox, 'RACK KEYS', '#cbd5e1', [0, 0.16, 0.094], 0.24, 0.055);
-  // ESD grounding plug & hanging coiled wrist strap
   part(keyBox, safetyYellow, [0, -0.24, 0.024], [0.16, 0.09, 0.04]);
   const esdLoop = new THREE.CatmullRomCurve3([
     new THREE.Vector3(-0.02, -0.26, 0.044),
@@ -1065,7 +1200,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   ]);
   keyBox.add(new THREE.Mesh(trackGeometry(new THREE.TubeGeometry(esdLoop, 18, 0.009, 6, false)), cableColors[0]));
 
-  // Hearing Protection Hook & Caution Sign (between SOC wall screen and CRAC 01)
   const ppeStation = fixture('Hearing protection and safety placard', [2.34, 0, -3.08]);
   const safetySign = createCanvasPanel(
     320,
@@ -1097,11 +1231,9 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     safetySign.position.set(0, 2.26, 0.018);
     ppeStation.add(safetySign);
   }
-  // Wall peg + yellow/black hearing protection earmuffs + staff lanyard badge
   part(ppeStation, steel, [0, 1.72, 0.018], [0.36, 0.08, 0.022]);
   part(ppeStation, chrome, [-0.08, 1.72, 0.056], [0.022, 0.022, 0.07], cylinderGeometry, [Math.PI / 2, 0, 0]);
   part(ppeStation, chrome, [0.1, 1.72, 0.056], [0.022, 0.022, 0.07], cylinderGeometry, [Math.PI / 2, 0, 0]);
-  // Earmuffs hanging on left peg
   const muffBand = new THREE.Mesh(headsetBandGeo, rubber);
   muffBand.position.set(-0.08, 1.65, 0.068);
   ppeStation.add(muffBand);
@@ -1109,7 +1241,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     part(ppeStation, safetyYellow, [-0.08 + side * 0.084, 1.62, 0.068], [0.044, 0.095, 0.076]);
     part(ppeStation, rubber, [-0.08 + side * 0.058, 1.62, 0.068], [0.016, 0.088, 0.07]);
   }
-  // Staff ID lanyard hanging on right peg
   const lanyardCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(0.085, 1.72, 0.068),
     new THREE.Vector3(0.06, 1.54, 0.052),
@@ -1126,7 +1257,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   // =========================================================================
 
   const shelving = fixture('IT supplies and spares shelving rack', [4.28, 0, -1.55], -Math.PI / 2);
-  // 4 steel uprights grounded at y = 0
   for (const [px, pz] of [
     [-0.65, -0.22],
     [0.65, -0.22],
@@ -1135,12 +1265,10 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   ]) {
     part(shelving, steel, [px, 0.99, pz], [0.042, 1.98, 0.042]);
   }
-  // 4 shelf decks
   for (const sy of [0.14, 0.7, 1.26, 1.82]) {
     part(shelving, sheet, [0, sy, 0], [1.34, 0.032, 0.48]);
   }
 
-  // Shelf 1 (y = 0.156): Cat6 Pull Box with cable tail + Cardboard Spare Server Box
   part(shelving, cardboard, [-0.34, 0.34, 0.0], [0.4, 0.36, 0.38]);
   part(shelving, binBlue, [-0.34, 0.44, 0.193], [0.3, 0.08, 0.004]);
   const pullTail = new THREE.CatmullRomCurve3([
@@ -1153,7 +1281,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   part(shelving, packingTape, [0.28, 0.482, -0.01], [0.565, 0.005, 0.05]);
   part(shelving, paperWhite, [0.16, 0.34, 0.193], [0.16, 0.1, 0.004]);
 
-  // Shelf 2 (y = 0.716): 4 Color-Coded Stackable Parts Bins
   const binSpecs: Array<[number, THREE.Material]> = [
     [-0.46, binBlue],
     [-0.16, binSlate],
@@ -1166,7 +1293,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     part(shelving, paperWhite, [bx, 0.8, 0.203], [0.14, 0.055, 0.004]);
   });
 
-  // Shelf 3 (y = 1.276): Row of Standing 3-Ring Documentation Binders + Rugged Tool Case
   const binderMats = [binderNavy, binderRed, binderTeal, binderNavy, yellow, binderRed, binderTeal];
   binderMats.forEach((mat, i) => {
     const tilt = i === binderMats.length - 1 ? -0.18 : 0;
@@ -1174,13 +1300,11 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     part(shelving, mat, [bx, 1.43, 0.02], [0.058, 0.3, 0.28], boxGeometry, [0, 0, tilt]);
     part(shelving, paperWhite, [bx, 1.48, 0.162], [0.034, 0.08, 0.004], boxGeometry, [0, 0, tilt]);
   });
-  // Black rugged Pelican-style tool case with yellow latches
   part(shelving, trim, [0.34, 1.38, 0.01], [0.46, 0.2, 0.34]);
   part(shelving, safetyYellow, [0.2, 1.38, 0.183], [0.04, 0.06, 0.012]);
   part(shelving, safetyYellow, [0.48, 1.38, 0.183], [0.04, 0.06, 0.012]);
   part(shelving, rubber, [0.34, 1.38, 0.195], [0.14, 0.026, 0.024]);
 
-  // Shelf 4 (y = 1.836): Compressed Air Duster Cans, ESD Gloves Box, Spare Coils
   for (const cx of [-0.46, -0.35]) {
     part(shelving, brushedAluminum, [cx, 1.94, 0.05], [0.072, 0.2, 0.072], cylinderGeometry);
     part(shelving, trim, [cx, 2.05, 0.05], [0.056, 0.036, 0.056], cylinderGeometry);
@@ -1197,20 +1321,18 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   }
 
   // =========================================================================
-  // 10. COFFEE & BREAK CREDENZA + POTTED SNAKE PLANT + RECYCLING BINS
+  // 10. COFFEE & BREAK CREDENZA (INTERACTIVE BREWER + STEAM) + PLANT + BINS
   // =========================================================================
 
   const coffeeStation = fixture('Coffee and hydration break credenza', [3.68, 0, 0.92], -Math.PI / 2 - 0.16);
-  // Steel cabinet base + warm walnut wood counter top
   part(coffeeStation, trim, [0, 0.39, 0], [0.96, 0.78, 0.48]);
   part(coffeeStation, warmWood, [0, 0.8, 0], [1.02, 0.044, 0.52]);
-  // Front cabinet doors & brushed metal handles
   for (const dx of [-0.23, 0.23]) {
     part(coffeeStation, sheet, [dx, 0.4, 0.244], [0.43, 0.68, 0.016]);
     part(coffeeStation, brushedAluminum, [dx > 0 ? dx - 0.15 : dx + 0.15, 0.48, 0.26], [0.018, 0.14, 0.024]);
   }
 
-  // Drip Coffee Maker on left half of credenza (surface y = 0.822)
+  // Drip Coffee Maker on left half of credenza (surface y = 0.822 — interactive brew cycle!)
   const coffeeMaker = new THREE.Group();
   coffeeMaker.position.set(-0.24, 0.822, -0.02);
   coffeeStation.add(coffeeMaker);
@@ -1218,14 +1340,47 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   part(coffeeMaker, trim, [0, 0.19, -0.08], [0.22, 0.34, 0.11]);
   part(coffeeMaker, brushedAluminum, [0, 0.21, -0.022], [0.18, 0.26, 0.01]);
   part(coffeeMaker, trim, [0, 0.33, 0.03], [0.22, 0.07, 0.22]);
-  part(coffeeMaker, redLed, [0.075, 0.038, 0.11], [0.016, 0.012, 0.012]);
-  // Glass carafe half-full of coffee
+  part(coffeeMaker, coffeeLedMat, [0.075, 0.038, 0.11], [0.018, 0.014, 0.014]);
   part(coffeeMaker, glassCarafe, [0, 0.115, 0.05], [0.15, 0.16, 0.15], cylinderGeometry);
-  part(coffeeMaker, coffeeLiquid, [0, 0.082, 0.05], [0.136, 0.085, 0.136], cylinderGeometry);
+  const carafeCoffeeMesh = part(coffeeMaker, coffeeLiquid, [0, 0.078, 0.05], [0.136, 0.078, 0.136], cylinderGeometry);
   part(coffeeMaker, rubber, [0, 0.198, 0.05], [0.14, 0.022, 0.14], cylinderGeometry);
   part(coffeeMaker, rubber, [0.095, 0.12, 0.05], [0.022, 0.12, 0.024]);
 
-  // Stack of Paper Coffee Cups + Sugar/Stirrer Caddy + Spare Mug
+  // Rising soft steam wisps (animated while brewing and right after)
+  const steamPuffs: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; phase: number; xOff: number; zOff: number }> = [];
+  for (let i = 0; i < 4; i++) {
+    const puffMat = trackMaterial(
+      new THREE.MeshBasicMaterial({
+        color: 0xe2e8f0,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      }),
+    );
+    const puffMesh = new THREE.Mesh(sphereGeometry, puffMat);
+    puffMesh.position.set(0, 0.23, 0.05);
+    puffMesh.scale.setScalar(0.035);
+    puffMesh.visible = false;
+    coffeeMaker.add(puffMesh);
+    steamPuffs.push({
+      mesh: puffMesh,
+      mat: puffMat,
+      phase: i * 0.25,
+      xOff: (i % 2 === 0 ? -1 : 1) * 0.018,
+      zOff: (i < 2 ? 0.04 : 0.06),
+    });
+  }
+
+  registerInteractive(
+    coffeeMaker,
+    'coffee_maker',
+    'tactile',
+    'Break-room coffee maker',
+    (s) => (s.isBrewing ? 'Brewing fresh pot…' : 'Click to brew a fresh pot of coffee'),
+    [0, 0.19, 0.02],
+    [0.3, 0.4, 0.32],
+  );
+
   for (let i = 0; i < 4; i++) {
     part(coffeeStation, paperWhite, [0.1, 0.87 + i * 0.022, -0.06], [0.076, 0.095, 0.076], coneGeometry, [Math.PI, 0, 0]);
   }
@@ -1234,7 +1389,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   part(coffeeStation, ceramicTerracotta, [0.35, 0.915, -0.08], [0.045, 0.06, 0.045]);
   addMug(coffeeStation, [0.22, 0.822, 0.12], ceramicWhite, 0.4);
 
-  // Floor-Standing Potted Snake Plant (organic warmth against metal racks)
   const floorPlant = fixture('Potted snake plant', [3.08, 0, 1.68]);
   const planterGeo = trackGeometry(new THREE.CylinderGeometry(0.185, 0.135, 0.36, 18));
   part(floorPlant, ceramicTerracotta, [0, 0.18, 0], [1, 1, 1], planterGeo);
@@ -1244,7 +1398,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   planterRim.rotation.x = Math.PI / 2;
   floorPlant.add(planterRim);
   part(floorPlant, soil, [0, 0.338, 0], [0.33, 0.024, 0.33], cylinderGeometry);
-  // Layered upright sword-shaped snake-plant blades with varied heights & lean
   const leafSpecs: Array<[number, number, number, number, number, number]> = [
     [0.0, 0.0, 0.62, 0.06, 0.04, 0.0],
     [0.055, 0.035, 0.56, 0.058, 0.12, 0.6],
@@ -1271,7 +1424,6 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
     );
   });
 
-  // Dual Recycling & Waste Bins tucked beside the break credenza
   const recycling = fixture('Recycling and waste station', [3.84, 0, 1.66], -Math.PI / 2 - 0.16);
   part(recycling, binBlue, [-0.17, 0.26, 0], [0.3, 0.52, 0.28]);
   part(recycling, trim, [-0.17, 0.53, 0], [0.32, 0.036, 0.3]);
@@ -1280,8 +1432,187 @@ export function createRoomProps(options: RoomPropsOptions = {}) {
   part(recycling, rubber, [0.17, 0.53, 0], [0.32, 0.036, 0.3]);
   part(recycling, steel, [0.17, 0.36, 0.143], [0.13, 0.09, 0.004]);
 
+  // Helper to sync coffee liquid mesh height to [0.18..0.92]
+  const syncCarafeCoffeeMesh = () => {
+    const height = 0.032 + state.coffeeLevel * 0.108;
+    carafeCoffeeMesh.scale.set(0.136, height, 0.136);
+    carafeCoffeeMesh.position.y = 0.038 + height / 2;
+  };
+  syncCarafeCoffeeMesh();
+
+  const trigger = (id: RoomPropId, opts?: { reducedMotion?: boolean }): RoomPropTriggerResult => {
+    const reducedMotion = Boolean(opts?.reducedMotion);
+
+    if (id === 'desk_lamp') {
+      state.lampOn = !state.lampOn;
+      lampGlow.color.setHex(state.lampOn ? 0xffe2a8 : 0x334155);
+      return {
+        action: 'tactile',
+        message: state.lampOn ? 'Switched on Desk 1 warm task lamp.' : 'Switched off Desk 1 task lamp.',
+      };
+    }
+
+    if (id === 'coffee_maker') {
+      if (state.isBrewing) {
+        const pct = Math.round(state.brewProgress * 100);
+        return {
+          action: 'tactile',
+          message: `Coffee maker is brewing (${pct}% complete)…`,
+        };
+      }
+      if (reducedMotion) {
+        state.coffeeLevel = 0.92;
+        state.brewCount += 1;
+        syncCarafeCoffeeMesh();
+        coffeeLedMat.color.setHex(0x4ade80);
+        return {
+          action: 'tactile',
+          message: 'Fresh pot of coffee brewed and ready on the warming plate.',
+        };
+      }
+      state.isBrewing = true;
+      brewElapsed = 0;
+      state.brewProgress = 0;
+      state.coffeeLevel = 0.18;
+      syncCarafeCoffeeMesh();
+      coffeeLedMat.color.setHex(0xfbbf24);
+      return {
+        action: 'tactile',
+        message: 'Started brewing a fresh pot of NOC shift coffee…',
+      };
+    }
+
+    if (id === 'chair_1' || id === 'chair_2') {
+      const pivot = chairPivots.get(id);
+      if (reducedMotion) {
+        if (pivot) pivot.rotation.y += 0.45 * chairSpinDir[id];
+        chairSpinDir[id] *= -1;
+        return { action: 'tactile' };
+      }
+      const impulse = 9.2 * chairSpinDir[id];
+      chairSpinDir[id] *= -1;
+      state.chairSpins[id] = THREE.MathUtils.clamp(state.chairSpins[id] + impulse, -16, 16);
+      return { action: 'tactile' };
+    }
+
+    if (id === 'whiteboard') {
+      return { action: 'inspect', modal: 'whiteboard' };
+    }
+
+    if (id === 'pinboard') {
+      return { action: 'inspect', modal: 'pinboard' };
+    }
+
+    if (id === 'cable_tester_cart' || id === 'cable_tester_desk2') {
+      testerFlashTimer = 0.65;
+      testerDisplayMat.color.setHex(0x38bdf8);
+      return { action: 'inspect', modal: 'cable_tester' };
+    }
+
+    if (id === 'crash_laptop') {
+      laptopWakeTimer = 0.55;
+      return { action: 'console' };
+    }
+
+    return { action: 'tactile' };
+  };
+
+  const update = (delta: number, elapsed: number, opts?: RoomPropsUpdateOptions): { brewJustFinished: boolean } => {
+    const dt = Math.min(Math.max(delta, 0), 0.1);
+    const reducedMotion = Boolean(opts?.reducedMotion);
+    let brewJustFinished = false;
+
+    // 1. Smoothly damp Desk 1 warm lamp intensity
+    if (opts?.deskLampLight) {
+      const targetIntensity = state.lampOn ? (opts.diagActive ? 0.5 : 1.9) : 0;
+      opts.deskLampLight.intensity = reducedMotion
+        ? targetIntensity
+        : THREE.MathUtils.damp(opts.deskLampLight.intensity, targetIntensity, 10, dt);
+    }
+
+    // 2. Ergonomic chair spin kinematics with exponential friction damping
+    for (const chairId of ['chair_1', 'chair_2'] as const) {
+      const velocity = state.chairSpins[chairId];
+      if (Math.abs(velocity) > 0.02) {
+        const pivot = chairPivots.get(chairId);
+        if (pivot) {
+          pivot.rotation.y += velocity * dt;
+        }
+        state.chairSpins[chairId] = velocity * Math.exp(-2.8 * dt);
+      } else if (velocity !== 0) {
+        state.chairSpins[chairId] = 0;
+      }
+    }
+
+    // 3. Coffee maker brew cycle & rising steam wisps
+    if (state.isBrewing) {
+      brewElapsed += dt;
+      state.brewProgress = Math.min(1, brewElapsed / BREW_DURATION_SEC);
+      state.coffeeLevel = 0.18 + state.brewProgress * 0.74;
+      syncCarafeCoffeeMesh();
+
+      // Blink amber LED while brewing
+      const pulse = Math.sin(elapsed * 8) > 0;
+      coffeeLedMat.color.setHex(pulse ? 0xfbbf24 : 0x92400e);
+
+      if (state.brewProgress >= 1) {
+        state.isBrewing = false;
+        state.brewCount += 1;
+        warmSteamResidual = 6.0;
+        coffeeLedMat.color.setHex(0x4ade80);
+        brewJustFinished = true;
+      }
+    } else if (warmSteamResidual > 0) {
+      warmSteamResidual = Math.max(0, warmSteamResidual - dt);
+    }
+
+    const steamStrength = reducedMotion ? 0 : state.isBrewing ? 1 : Math.min(1, warmSteamResidual / 6.0);
+    for (const puff of steamPuffs) {
+      if (steamStrength <= 0.01) {
+        puff.mesh.visible = false;
+        puff.mat.opacity = 0;
+        continue;
+      }
+      puff.mesh.visible = true;
+      const cycle = (elapsed * 0.55 + puff.phase) % 1;
+      const y = 0.215 + cycle * 0.26;
+      const sway = Math.sin(elapsed * 2.4 + puff.phase * Math.PI * 2) * 0.016;
+      puff.mesh.position.set(puff.xOff + sway, y, puff.zOff);
+      const scale = 0.026 + cycle * 0.045;
+      puff.mesh.scale.setScalar(scale);
+      const fade = Math.sin(cycle * Math.PI);
+      puff.mat.opacity = fade * 0.34 * steamStrength;
+    }
+
+    // 4. Subtle crash-cart laptop lid wake pulse
+    if (laptopWakeTimer > 0) {
+      laptopWakeTimer = Math.max(0, laptopWakeTimer - dt);
+      const bump = reducedMotion ? 0 : Math.sin((laptopWakeTimer / 0.55) * Math.PI) * 0.07;
+      laptopLid.rotation.x = -0.32 - bump;
+    } else if (laptopLid.rotation.x !== -0.32) {
+      laptopLid.rotation.x = -0.32;
+    }
+
+    // 5. Handheld cable tester LCD flash settle
+    if (testerFlashTimer > 0) {
+      testerFlashTimer = Math.max(0, testerFlashTimer - dt);
+      if (testerFlashTimer === 0) {
+        testerDisplayMat.color.setHex(0x1f5c52);
+      }
+    }
+
+    return { brewJustFinished };
+  };
+
   return {
     group: roomProps,
+    interactives,
+    getState: (): RoomPropsState => ({
+      ...state,
+      chairSpins: { ...state.chairSpins },
+    }),
+    trigger,
+    update,
     dispose() {
       roomProps.removeFromParent();
       for (const mesh of batches) mesh.dispose();

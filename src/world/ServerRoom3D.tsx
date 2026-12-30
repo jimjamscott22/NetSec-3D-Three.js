@@ -9,7 +9,8 @@ import {
   createRackPlate, frontRackView, rackUnitAccent, rackUnitView, rearRackView,
   roomOrbitFov, roomOverview, PORTRAIT_ROOM_SHIFT, RACK_LAYOUT, type RackName,
 } from './rackPresentation';
-import { createRoomProps } from './roomProps';
+import { createRoomProps, type RoomPropId, type RoomPropModalKind } from './roomProps';
+import { RoomPropInspectorDialog } from '../ui/RoomPropInspectorDialog';
 import {
   Camera,
   Layers,
@@ -481,6 +482,8 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
   // Interaction state
   const [hoveredPort, setHoveredPort] = useState<string | null>(null);
   const [hoveredDevice, setHoveredDevice] = useState<string | null>(null);
+  const [hoveredProp, setHoveredProp] = useState<{ label: string; hint: string } | null>(null);
+  const [activePropModal, setActivePropModal] = useState<RoomPropModalKind | null>(null);
   const [selectedUnitId, setSelectedUnitId] = useState<string>('R1');
   const [slidOutUnitIds, setSlidOutUnitIds] = useState<string[]>(['WEB1']); // WEB1 slid out slightly by default
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -1224,15 +1227,6 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     roomEnv.dispose();
     pmremGenerator.dispose();
 
-    // Subtle procedural studio environment for metallic and ceramic surface highlights
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
-    scene.environment = envTarget.texture;
-    scene.environmentIntensity = 0.42;
-    roomEnv.dispose();
-    pmremGenerator.dispose();
-
     // Shared player rig for first-person and over-the-shoulder exploration.
     const playerPosition = new THREE.Vector3(1.1, 0, 2.2);
     let playerYaw = 0;
@@ -1305,19 +1299,6 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     const socWallGlow = new THREE.PointLight(0x0284c7, 3.8, 8);
     socWallGlow.position.set(0, 2.4, -2.85);
     scene.add(socWallGlow);
-
-    // Warm Human Workspace Accent Lights (desk lamp & coffee break station)
-    const deskLampLight = new THREE.PointLight(0xffcf96, 1.9, 4.2, 1.6);
-    deskLampLight.position.set(0.06, 1.18, 0.48);
-    scene.add(deskLampLight);
-
-    const breakAreaLight = new THREE.PointLight(0xffd7a8, 1.35, 5.2, 1.5);
-    breakAreaLight.position.set(3.25, 1.85, 0.92);
-    scene.add(breakAreaLight);
-
-    const whiteboardFillLight = new THREE.PointLight(0xe2e8f0, 1.15, 5.0, 1.5);
-    whiteboardFillLight.position.set(-3.7, 2.2, 0.15);
-    scene.add(whiteboardFillLight);
 
     // Warm Human Workspace Accent Lights (desk lamp & coffee break station)
     const deskLampLight = new THREE.PointLight(0xffcf96, 1.9, 4.2, 1.6);
@@ -2224,6 +2205,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
     // Raycaster for mouse interaction
     const raycaster = new THREE.Raycaster();
     const mouse = new THREE.Vector2();
+    const reducedMotionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
 
     const handleMouseMove = (event: MouseEvent) => {
       const rect = container.getBoundingClientRect();
@@ -2241,6 +2223,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         if (found) {
           setHoveredPort(found.portId);
           setHoveredDevice(null);
+          setHoveredProp(null);
           container.style.cursor = 'pointer';
           return;
         }
@@ -2255,6 +2238,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         if (found) {
           setHoveredPort(null);
           setHoveredDevice(`Cable: ${found.linkKey}`);
+          setHoveredProp(null);
           container.style.cursor = 'pointer';
           return;
         }
@@ -2277,6 +2261,7 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
             setHoveredDevice(found.id);
           }
           setHoveredPort(null);
+          setHoveredProp(null);
           container.style.cursor = 'pointer';
           return;
         }
@@ -2294,14 +2279,31 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
           if (list.includes(hitMesh)) {
             setHoveredDevice(`${rackName} (Click to select rack for diagnostics)`);
             setHoveredPort(null);
+            setHoveredProp(null);
             container.style.cursor = 'pointer';
             return;
           }
         }
       }
 
+      // 5. Interactive room props hover
+      const propHitMeshes = roomProps.interactives.map((item) => item.hitMesh);
+      const propHits = raycaster.intersectObjects(propHitMeshes);
+      if (propHits.length > 0) {
+        const propId = propHits[0].object.userData.roomPropId as RoomPropId | undefined;
+        const prop = roomProps.interactives.find((item) => item.id === propId);
+        if (prop) {
+          setHoveredPort(null);
+          setHoveredDevice(null);
+          setHoveredProp({ label: prop.label, hint: prop.getHint(roomProps.getState()) });
+          container.style.cursor = 'pointer';
+          return;
+        }
+      }
+
       setHoveredPort(null);
       setHoveredDevice(null);
+      setHoveredProp(null);
       container.style.cursor = 'default';
     };
 
@@ -2405,6 +2407,40 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
             );
             return;
           }
+        }
+      }
+
+      // Check Interactive Room Props Click (below rack/cable/port priority)
+      const propHitMeshes = roomProps.interactives.map((item) => item.hitMesh);
+      const propHits = raycaster.intersectObjects(propHitMeshes);
+      if (propHits.length > 0) {
+        const propId = propHits[0].object.userData.roomPropId as RoomPropId | undefined;
+        const prop = roomProps.interactives.find((item) => item.id === propId);
+        if (prop) {
+          const reducedMotion = reducedMotionQuery?.matches ?? false;
+          const result = roomProps.trigger(prop.id, { reducedMotion });
+
+          if (prop.id === 'desk_lamp') sounds.playSwitchClick();
+          else if (prop.id === 'chair_1' || prop.id === 'chair_2') sounds.playChairSwivel();
+          else if (prop.id === 'coffee_maker') sounds.playBrewStart();
+          else if (prop.id === 'cable_tester_cart' || prop.id === 'cable_tester_desk2') sounds.playTesterBeep();
+          else sounds.playKeyClick();
+
+          if (result.message) showToast(result.message);
+          if (result.action === 'inspect' && result.modal) {
+            setActivePropModal(result.modal);
+          } else if (result.action === 'console') {
+            const preferredOrder = ['S1', 'R1', 'WEB1', primaryWorkstationId];
+            const targetDeviceId =
+              preferredOrder.find((id) => sim.devices.has(id)) ?? Array.from(sim.devices.keys())[0];
+            if (targetDeviceId) {
+              liveRef.current.onOpenTerminal(targetDeviceId);
+              showToast(`Connected crash-cart serial console to ${targetDeviceId}.`);
+            }
+          }
+
+          setHoveredProp({ label: prop.label, hint: prop.getHint(roomProps.getState()) });
+          return;
         }
       }
 
@@ -2601,6 +2637,17 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       ceilingFillLight.intensity = THREE.MathUtils.damp(ceilingFillLight.intensity, diagActive ? 0.75 : 2.2, 6, delta);
 
       const elapsed = clock.elapsedTime;
+      const reducedMotion = reducedMotionQuery?.matches ?? false;
+      const propTick = roomProps.update(delta, elapsed, {
+        deskLampLight,
+        diagActive,
+        reducedMotion,
+      });
+      if (propTick.brewJustFinished) {
+        sounds.playSuccessBeep();
+        showToast('Fresh pot of coffee is ready on the warming plate.');
+      }
+
       for (const halo of diagnosticHaloMaterialsRef.current) {
         halo.mat.opacity = halo.baseOpacity * (0.78 + 0.22 * Math.sin(elapsed * 4.2 + halo.phase));
       }
@@ -2861,6 +2908,8 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
         material.dispose();
       }
       roomProps.dispose();
+      setHoveredProp(null);
+      setActivePropModal(null);
       envTarget.dispose();
       scene.environment = null;
       sceneRef.current = null;
@@ -3209,6 +3258,18 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
             <div className="text-indigo-300 font-semibold">{hoveredDevice}</div>
             <div className="text-slate-400 text-[11px]">Click to inspect unit, slide rails, or eject drive</div>
           </div>
+        </div>
+      )}
+
+      {hoveredProp && !hoveredPort && !hoveredDevice && (
+        <div
+          className="ops-panel absolute bottom-24 left-1/2 -translate-x-1/2 z-20 px-3.5 py-2 text-xs pointer-events-none whitespace-nowrap"
+          role="status"
+          aria-live="polite"
+        >
+          <span className="font-semibold text-slate-100">{hoveredProp.label}</span>
+          <span className="mx-2 text-slate-500" aria-hidden="true">·</span>
+          <span className="text-cyan-300">{hoveredProp.hint}</span>
         </div>
       )}
 
@@ -4018,6 +4079,18 @@ export const ServerRoom3D: React.FC<ServerRoom3DProps> = ({
       {/* Interactive Toast Notifications */}
       {toastMessage && (
         <div className="ops-panel room-toast" role="status"><span>{toastMessage}</span></div>
+      )}
+
+      {/* Interactive Room Prop Close-Up Inspector Dialogs */}
+      {activePropModal && (
+        <RoomPropInspectorDialog
+          kind={activePropModal}
+          sim={sim}
+          isDiagnosticMode={isDiagnosticMode}
+          onToggleDiagnosticMode={() => setIsDiagnosticMode((prev) => !prev)}
+          onOpenTerminal={onOpenTerminal}
+          onClose={() => setActivePropModal(null)}
+        />
       )}
     </div>
   );
